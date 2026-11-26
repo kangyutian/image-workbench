@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
-import { BarChart3, Image, Loader2, LogOut, Plus, RefreshCw, ShieldCheck, Trash2, Users, X } from "lucide-react";
+import { BarChart3, Image, Loader2, LogOut, Plus, RefreshCw, ShieldCheck, ShieldOff, Trash2, Users, X } from "lucide-react";
 import App from "./App";
-import { createUser, deleteUser, getCurrentUser, getUsageSummary, listUsers, signIn, signOut, syncUsage, type UsageAccountSummary, type UsageSummary, type WorkbenchRole, type WorkbenchUser } from "./authApi";
+import { createUser, deleteUser, getCurrentUser, getUsageSummary, listUsers, setVolcanoVideoAccess, signIn, signOut, syncUsage, type UsageAccountSummary, type UsageSummary, type WorkbenchRole, type WorkbenchUser } from "./authApi";
 
 type View = "workbench" | "users" | "usage";
 
@@ -43,6 +43,7 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<WorkbenchRole>("user");
   const [saving, setSaving] = useState(false);
+  const [accessSaving, setAccessSaving] = useState("");
 
   async function refresh() {
     setLoading(true); setError("");
@@ -62,6 +63,12 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
     if (!window.confirm(`删除用户 ${user.username}？此操作无法撤销。`)) return;
     try { await deleteUser(user.username); await refresh(); } catch (cause) { setError(cause instanceof Error ? cause.message : "Unable to delete user."); }
   }
+  async function toggleVolcanoVideo(user: WorkbenchUser) {
+    setAccessSaving(user.username); setError("");
+    try { await setVolcanoVideoAccess(user.username, !user.volcanoVideoEnabled); await refresh(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "无法更新火山官方视频权限。"); }
+    finally { setAccessSaving(""); }
+  }
   const activeUsers = users.length;
 
   return <section className="user-admin" aria-label="用户管理">
@@ -69,9 +76,9 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
     <section className="user-summary"><div><span>用户总数</span><strong>{users.length} 人</strong></div><div><span>活跃用户</span><strong>{activeUsers} 人</strong></div><button className="create-user-button" onClick={() => setShowCreate(true)}><Plus size={19} />新增用户</button></section>
     {error && <p className="inline-error">{error}</p>}
     <section className="user-table-wrap">
-      <div className="user-table" role="table"><div className="user-row user-table-head" role="row"><span>用户名</span><span>角色</span><span>创建时间</span><span>最近登录</span><span>状态</span><span>操作</span></div>
+      <div className="user-table" role="table"><div className="user-row user-table-head" role="row"><span>用户名</span><span>角色</span><span>创建时间</span><span>最近登录</span><span>状态</span><span>火山官方视频</span><span>操作</span></div>
       {loading ? <div className="user-loading"><Loader2 className="spin" size={20} />正在加载用户</div> : users.map((user) => <div className="user-row" role="row" key={user.username}>
-        <strong>{user.username}</strong><span>{user.role === "admin" ? "管理员" : "普通用户"}</span><span>{formatDate(user.createdAt)}</span><span>{user.lastLoginAt ? formatDate(user.lastLoginAt) : "尚未登录"}</span><span><i className="status-dot" />活跃</span><span>{user.username !== currentUser.username && <button className="icon-danger" title={`删除 ${user.username}`} onClick={() => void removeUser(user)}><Trash2 size={17} /></button>}</span>
+        <strong>{user.username}</strong><span>{user.role === "admin" ? "管理员" : "普通用户"}</span><span>{formatDate(user.createdAt)}</span><span>{user.lastLoginAt ? formatDate(user.lastLoginAt) : "尚未登录"}</span><span><i className="status-dot" />活跃</span><span>{user.role === "admin" ? <small className="admin-default-access">管理员默认</small> : <button className={`access-toggle ${user.volcanoVideoEnabled ? "enabled" : ""}`} type="button" aria-pressed={Boolean(user.volcanoVideoEnabled)} title={user.volcanoVideoEnabled ? "撤销火山官方视频权限" : "开通火山官方视频权限"} disabled={accessSaving === user.username} onClick={() => void toggleVolcanoVideo(user)}>{user.volcanoVideoEnabled ? <><ShieldCheck size={15} />已开通</> : <><ShieldOff size={15} />未开通</>}</button>}</span><span>{user.username !== currentUser.username && <button className="icon-danger" title={`删除 ${user.username}`} onClick={() => void removeUser(user)}><Trash2 size={17} /></button>}</span>
       </div>)}</div>
     </section>
     {showCreate && <div className="modal-backdrop" role="presentation"><form className="user-dialog" onSubmit={addUser}><header><div><p className="eyebrow">New user</p><h2>新增用户</h2></div><button type="button" className="icon-button" title="关闭" onClick={() => setShowCreate(false)}><X size={19} /></button></header><label className="field"><span>用户名</span><input value={username} onChange={(event) => setUsername(event.target.value)} pattern="[A-Za-z0-9_.-]{3,48}" required /></label><label className="field"><span>初始密码</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} minLength={10} required /></label><label className="field"><span>角色</span><select value={role} onChange={(event) => setRole(event.target.value as WorkbenchRole)}><option value="user">普通用户</option><option value="admin">管理员</option></select></label><footer><button type="button" className="secondary-button" onClick={() => setShowCreate(false)}>取消</button><button className="create-user-button" disabled={saving}>{saving ? "创建中" : "创建用户"}</button></footer></form></div>}
@@ -209,5 +216,5 @@ export default function AuthenticatedApp() {
   if (!ready) return <main className="boot-screen"><Loader2 className="spin" size={26} /></main>;
   if (!user) return <LoginScreen onSignedIn={setUser} />;
   async function logout() { await signOut(); setUser(null); setView("workbench"); }
-  return <div className="protected-shell"><aside className="app-sidebar"><div className="brand"><span className="brand-mark"><Image size={22} /></span><span>image ai -- ice</span></div><nav><button className={view === "workbench" ? "active" : ""} onClick={() => setView("workbench")}><Image size={19} />工作台</button>{user.role === "admin" && <div className="sidebar-admin-group"><span>管理员</span><button className={view === "users" ? "active" : ""} onClick={() => setView("users")}><Users size={19} />用户管理</button><button className={view === "usage" ? "active" : ""} onClick={() => setView("usage")}><BarChart3 size={19} />用量统计</button></div>}</nav><div className="sidebar-footer-links"><button type="button" onClick={() => setView("workbench")}>? 帮助中心</button><button type="button" onClick={() => setView("workbench")}>↗ 反馈建议</button></div><div className="sidebar-account"><span><span className="account-avatar">W</span><span><strong>Wavespeed</strong><small>专业版</small></span></span><button title="退出登录" onClick={() => void logout()}><LogOut size={18} /></button></div></aside><main className="protected-content">{view === "users" && user.role === "admin" ? <UserManagement currentUser={user} /> : view === "usage" && user.role === "admin" ? <UsageManagement /> : <App />}</main></div>;
+  return <div className="protected-shell"><aside className="app-sidebar"><div className="brand"><span className="brand-mark"><Image size={22} /></span><span>image ai -- ice</span></div><nav><button className={view === "workbench" ? "active" : ""} onClick={() => setView("workbench")}><Image size={19} />工作台</button>{user.role === "admin" && <div className="sidebar-admin-group"><span>管理员</span><button className={view === "users" ? "active" : ""} onClick={() => setView("users")}><Users size={19} />用户管理</button><button className={view === "usage" ? "active" : ""} onClick={() => setView("usage")}><BarChart3 size={19} />用量统计</button></div>}</nav><div className="sidebar-footer-links"><button type="button" onClick={() => setView("workbench")}>? 帮助中心</button><button type="button" onClick={() => setView("workbench")}>↗ 反馈建议</button></div><div className="sidebar-account"><span><span className="account-avatar">W</span><span><strong>Wavespeed</strong><small>专业版</small></span></span><button title="退出登录" onClick={() => void logout()}><LogOut size={18} /></button></div></aside><main className="protected-content">{view === "users" && user.role === "admin" ? <UserManagement currentUser={user} /> : view === "usage" && user.role === "admin" ? <UsageManagement /> : <App user={user} />}</main></div>;
 }

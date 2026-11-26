@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { extname, join, normalize, resolve } from "node:path";
 import ffmpegPath from "ffmpeg-static";
 import ffprobePackage from "ffprobe-static";
@@ -53,8 +53,13 @@ import { extractAnalysisFrames, frameDataUrl, probeVideo } from "./server/videoP
 import { mediaAbsolutePath, receiveVideoUpload, removeVideoRemixDirectory, resolveProjectMediaPath } from "./server/videoRemixUploads.mjs";
 import { VIDEO_REMIX_ASPECT_RATIOS, VIDEO_REMIX_IMAGE_MODELS, VIDEO_REMIX_LIMITS, VIDEO_REMIX_VIDEO_MODELS, invalidateShotAfterPromptEdit, normalizeVideoRemixSettings, publicVideoRemixProject, recomputeVideoRemixStatus, validateVideoRemixDraft } from "./shared/videoRemixModels.mjs";
 import { allStoryboardShotsApproved, imageRequestForShot, remixTaskMetadata, syncRemixTaskResult, videoRequestForShot } from "./server/videoRemixOrchestrator.mjs";
+import { canUseVolcanoVideo, isVolcanoVideoTask, isVolcanoVideoTaskInput, withVolcanoVideoAccess } from "./server/volcanoVideoAccess.mjs";
+import { createVolcanoVideoClient, normalizeVolcanoVideoInput, validateVolcanoVideoInput, volcanoVideoStatus, volcanoVideoPayloadFor, VOLCANO_VIDEO_MODELS } from "./server/volcanoVideo.mjs";
+import { runVolcanoVideoTask } from "./server/volcanoVideoWorker.mjs";
+import { createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
 
 const port = Number(process.env.PORT || 5173);
+const host = String(process.env.HOST || "0.0.0.0");
 const root = resolve("dist");
 const wavespeedBaseUrl = "https://api.wavespeed.ai/api/v3";
 const maxJsonBytes = 120 * 1024 * 1024;
@@ -71,6 +76,8 @@ const videoRemixesFile = resolve("data", "video-remixes.json");
 const stagedImagesRoot = resolve("data", "staged-images");
 const mcpUploadsRoot = resolve("data", "mcp-uploads");
 const videoRemixMediaRoot = resolve("data", "video-remix-media");
+const volcanoVideoResultsRoot = resolve("data", "volcano-video-results");
+const storeVolcanoVideoResult = createVolcanoVideoResultStore({ root: volcanoVideoResultsRoot });
 const maxReferenceImages = 10;
 const stagedUploadCleanupIntervalMs = 60 * 60 * 1000;
 const sessionMaxAgeSeconds = 7 * 24 * 60 * 60;
@@ -113,13 +120,24 @@ function cleanupExpiredMcpUploads() {
   }
 }
 
+function cleanupExpiredVolcanoVideoResults() {
+  try {
+    pruneVolcanoVideoResults({ root: volcanoVideoResultsRoot });
+  } catch (error) {
+    console.warn("Unable to clean expired Seedance video results", error instanceof Error ? error.message : error);
+  }
+}
+
 cleanupExpiredStagedUploads();
 cleanupExpiredMcpUploads();
+cleanupExpiredVolcanoVideoResults();
 const stagedUploadCleanupTimer = setInterval(() => {
   cleanupExpiredStagedUploads();
   cleanupExpiredMcpUploads();
 }, stagedUploadCleanupIntervalMs);
 stagedUploadCleanupTimer.unref();
+const volcanoVideoResultCleanupTimer = setInterval(cleanupExpiredVolcanoVideoResults, 24 * 60 * 60 * 1000);
+volcanoVideoResultCleanupTimer.unref();
 
 function usersStore() {
   if (!existsSync(usersFile)) {
@@ -208,7 +226,7 @@ function currentUser(req) {
     const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (!session?.username || !session?.role || Number(session.exp) < Date.now() / 1000) return null;
     const user = resolveSessionUser(session, usersStore().users);
-    return user ? { username: user.username, accountId: user.accountId, role: user.role } : null;
+    return user ? { username: user.username, accountId: user.accountId, role: user.role, volcanoVideoEnabled: canUseVolcanoVideo(user) } : null;
   } catch {
     return null;
   }
@@ -225,7 +243,7 @@ function clearSessionCookie(req) {
 }
 
 function publicUser(user) {
-  return { username: user.username, role: user.role, createdAt: user.createdAt, lastLoginAt: user.lastLoginAt || null };
+  return { username: user.username, role: user.role, volcanoVideoEnabled: canUseVolcanoVideo(user), createdAt: user.createdAt, lastLoginAt: user.lastLoginAt || null };
 }
 
 function migrateStoredAccountIds() {
@@ -1472,6 +1490,7 @@ async function executeWorkbenchTask(queuedTask) {
   if (queuedTask?.kind === "suite") return executeProductSuiteTask(queuedTask);
   const task = taskStore.get(queuedTask.id);
   if (!task || task.status === "cancelled" || task.status === "done") return;
+  if (isVolcanoVideoTask(task)) return executeVolcanoVideoTask(task);
   try {
     patchTaskAndUsage(task.id, { status: "running", error: "" });
     const request = task.input;
@@ -1548,6 +1567,38 @@ async function executeWorkbenchTask(queuedTask) {
     syncVideoRemixChildTask(task.id);
   }
   recordUsageTask(taskStore.get(task.id), true);
+}
+
+async function executeVolcanoVideoTask(task) {
+  try {
+    return await runVolcanoVideoTask({
+      task,
+      client: volcanoVideoClient(),
+      getTask: (id) => taskStore.get(id),
+      patchTask: (id, changes) => patchTaskAndUsage(id, changes, ["done", "error"].includes(changes.status)),
+      storeResult: storeVolcanoVideoResult,
+      safetyIdentifier: createHash("sha256").update(String(task.accountId || task.owner || task.id)).digest("hex"),
+      loadFirstFrameDataUrl: (image) => {
+        if (!image?.stagedPath) return "";
+        const staged = fileForStagedMedia(image, { root: stagedImagesRoot });
+        return imageBufferDataUrl(staged.buffer, staged.mimeType);
+      },
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "火山官方视频任务执行失败。";
+    const latest = taskStore.get(task.id);
+    const hasProviderTaskId = Boolean(latest?.providerTaskId);
+    const submissionUncertain = !hasProviderTaskId && Boolean(latest?.submissionStartedAt);
+    console.error("[volcano-video] task failed", JSON.stringify({ taskId: task.id, error: message }));
+    return patchTaskAndUsage(task.id, {
+      status: "error",
+      error: message,
+      submissionUncertain,
+      resumeAvailable: hasProviderTaskId,
+      retryable: !submissionUncertain && !hasProviderTaskId,
+      ...(submissionUncertain ? { warning: "提交状态未能保存，不能直接重试，以免重复计费。" } : {}),
+    }, true);
+  }
 }
 
 async function handleUploadMedia(req, res) {
@@ -1865,6 +1916,7 @@ function claimVideoReferences(input, owner, taskIdentifier, uploadStore) {
 async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadStore } = {}) {
   const ownerInfo = ownerIdentity(owner);
   if (input?.kind === "video") {
+    if (isVolcanoVideoTaskInput(input)) throw Object.assign(new Error("火山官方视频请使用专用接口创建任务。"), { statusCode: 400 });
     const normalized = { ...input, kind: "video" };
     const errors = validateVideoInput(normalized);
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
@@ -1933,8 +1985,218 @@ async function handleTasksCreate(req, res, owner, videoOnly = false) {
   }
 }
 
+function requireVolcanoVideoUser(req, res) {
+  const user = requireUser(req, res);
+  if (!user) return null;
+  if (!canUseVolcanoVideo(user)) {
+    sendJson(res, 403, { message: "你尚未获得火山官方视频的使用权限。" });
+    return null;
+  }
+  return user;
+}
+
+function volcanoVideoClient() {
+  return createVolcanoVideoClient({
+    apiKey: process.env.CME_SEEDANCE_API_KEY,
+    baseUrl: process.env.CME_SEEDANCE_API_BASE_URL,
+    timeoutMs: Number(process.env.CME_SEEDANCE_REQUEST_TIMEOUT_MS || 120_000),
+  });
+}
+
+function handleVolcanoVideoCapabilities(req, res) {
+  const user = requireVolcanoVideoUser(req, res);
+  if (!user) return;
+  sendJson(res, 200, {
+    capabilities: {
+      configured: Boolean(String(process.env.CME_SEEDANCE_API_KEY || "").trim()),
+      models: Object.entries(VOLCANO_VIDEO_MODELS).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration })),
+      ratios: ["adaptive", "16:9", "4:3", "1:1", "3:4", "9:16", "21:9"],
+      resolutions: ["480p", "720p", "1080p"],
+    },
+  });
+}
+
+function volcanoVideoFingerprint(input) {
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
+function enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint, retryOf = null) {
+  const existing = taskStore.list().find((task) => isVolcanoVideoTask(task)
+    && task.accountId === owner.accountId
+    && task.input?.idempotencyKey === idempotencyKey);
+  if (existing) {
+    if (existing.input.requestFingerprint !== fingerprint) throw Object.assign(new Error("该提交编号已用于另一组参数，请重新提交。"), { statusCode: 409 });
+    return { task: existing, created: false };
+  }
+
+  const active = taskStore.list().filter((task) => isVolcanoVideoTask(task)
+    && task.accountId === owner.accountId
+    && ["queued", "running", "cancel_requested"].includes(task.status));
+  if (active.length >= 1) throw Object.assign(new Error("当前账号已有一个火山官方视频任务正在处理，请完成后再提交。"), { statusCode: 429 });
+
+  const id = taskId();
+  const ownerInfo = ownerIdentity(owner);
+  const firstFrameImage = normalized.firstFrameImage
+    ? normalized.firstFrameImage.stagedPath
+      ? normalized.firstFrameImage
+      : claimStagedUploadReferences([normalized.firstFrameImage], {
+        owner: ownerInfo.username,
+        accountId: ownerInfo.accountId,
+        taskId: id,
+        store: stagedUploadStore,
+      })[0]
+    : null;
+  const input = {
+    ...normalized,
+    ...(firstFrameImage ? { firstFrameImage } : {}),
+    kind: "video",
+    provider: "volcano-official",
+    modelId: normalized.model,
+    idempotencyKey,
+    requestFingerprint: fingerprint,
+  };
+  const task = createTaskAndUsage({
+    id, owner: ownerInfo, kind: "video", expectedPredictionCount: 1, status: "queued",
+    input, results: [], error: "", predictionId: null, predictionIds: [], retryOf,
+  });
+  taskScheduler.enqueue(task);
+  return { task, created: true };
+}
+
+async function handleVolcanoVideoTaskCreate(req, res) {
+  const owner = requireVolcanoVideoUser(req, res);
+  if (!owner) return;
+  try {
+    const body = await readJsonBody(req);
+    const normalized = normalizeVolcanoVideoInput(body);
+    const errors = validateVolcanoVideoInput(body);
+    if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
+    const idempotencyKey = String(body?.idempotencyKey || "").trim();
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(idempotencyKey)) throw Object.assign(new Error("提交编号无效，请刷新后重试。"), { statusCode: 400 });
+    const fingerprint = volcanoVideoFingerprint(normalized);
+    const existing = taskStore.list().find((task) => isVolcanoVideoTask(task)
+      && task.accountId === owner.accountId
+      && task.input?.idempotencyKey === idempotencyKey);
+    if (existing) {
+      if (existing.input.requestFingerprint !== fingerprint) throw Object.assign(new Error("该提交编号已用于另一组参数，请重新提交。"), { statusCode: 409 });
+      sendJson(res, 200, { task: publicTask(existing) });
+      return;
+    }
+    if (!String(process.env.CME_SEEDANCE_API_KEY || "").trim()) throw Object.assign(new Error("官方视频服务尚未配置，请联系管理员。"), { statusCode: 503 });
+    const queued = enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint);
+    sendJson(res, queued.created ? 202 : 200, { task: publicTask(queued.task) });
+  } catch (error) {
+    sendJson(res, Number(error?.statusCode || 400), { message: error instanceof Error ? error.message : "无法创建视频任务。" });
+  }
+}
+
+function handleVolcanoVideoTaskList(res, owner) {
+  const tasks = taskStore.list().filter((task) => isVolcanoVideoTask(task) && ownsTask(task, owner))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .map(publicTask);
+  sendJson(res, 200, { tasks });
+}
+
+function handleVolcanoVideoTaskGet(req, res, owner) {
+  const id = decodeURIComponent(req.url.match(/^\/workbench\/volcano-video\/tasks\/([^/?]+)/)?.[1] || "");
+  const task = taskStore.get(id);
+  if (!isVolcanoVideoTask(task) || !ownsTask(task, owner)) return sendJson(res, 404, { message: "视频任务不存在。" });
+  sendJson(res, 200, { task: publicTask(task) });
+}
+
+function handleVolcanoVideoMedia(req, res, owner) {
+  const id = decodeURIComponent(req.url.match(/^\/workbench\/volcano-video\/tasks\/([^/?]+)\/media$/)?.[1] || "");
+  const task = taskStore.get(id);
+  if (!isVolcanoVideoTask(task) || !ownsTask(task, owner) || task.status !== "done") return sendJson(res, 404, { message: "视频结果不存在。" });
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) return sendJson(res, 404, { message: "视频结果不存在。" });
+  const path = join(volcanoVideoResultsRoot, `${id}.mp4`);
+  try {
+    const size = statSync(path).size;
+    const range = req.headers.range;
+    let start = 0;
+    let end = size - 1;
+    let status = 200;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match || (!match[1] && !match[2])) {
+        res.writeHead(416, { "content-range": `bytes */${size}`, "accept-ranges": "bytes" });
+        res.end();
+        return;
+      }
+      if (!match[1]) {
+        const suffixLength = Number(match[2]);
+        start = Math.max(0, size - suffixLength);
+      } else {
+        start = Number(match[1]);
+        end = match[2] ? Math.min(end, Number(match[2])) : end;
+      }
+      if (start >= size || end < start) {
+        res.writeHead(416, { "content-range": `bytes */${size}`, "accept-ranges": "bytes" });
+        res.end();
+        return;
+      }
+      status = 206;
+    }
+    res.writeHead(status, {
+      "content-type": "video/mp4",
+      "content-length": end - start + 1,
+      "accept-ranges": "bytes",
+      ...(status === 206 ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
+      "cache-control": "private, max-age=3600",
+      "x-content-type-options": "nosniff",
+    });
+    createReadStream(path, { start, end }).pipe(res);
+  } catch {
+    sendJson(res, 404, { message: "视频结果不存在或已过期。" });
+  }
+}
+
+async function handleVolcanoVideoTaskCancel(req, res, owner) {
+  const id = decodeURIComponent(req.url.match(/^\/workbench\/volcano-video\/tasks\/([^/?]+)\/cancel/)?.[1] || "");
+  const task = taskStore.get(id);
+  if (!isVolcanoVideoTask(task) || !ownsTask(task, owner)) return sendJson(res, 404, { message: "视频任务不存在。" });
+  if (["done", "error", "cancelled"].includes(task.status)) return sendJson(res, 200, { task: publicTask(task) });
+  if (!task.providerTaskId) {
+    if (task.submissionStartedAt) return sendJson(res, 409, { message: "正在确认上游任务状态，暂时无法取消。" });
+    return sendJson(res, 200, { task: publicTask(patchTaskAndUsage(id, { status: "cancelled", cancelledAt: new Date().toISOString() })) });
+  }
+  try {
+    await volcanoVideoClient().deleteTask(task.providerTaskId);
+    const cancelled = patchTaskAndUsage(id, { status: "cancelled", providerStatus: "cancelled", cancelledAt: new Date().toISOString() });
+    sendJson(res, 200, { task: publicTask(cancelled) });
+  } catch (error) {
+    const statusCode = Number(error?.statusCode || 502);
+    sendJson(res, statusCode, { message: statusCode === 409 ? "该任务已开始生成，移动云不支持取消。" : "暂时无法向移动云确认取消状态，请稍后重试。" });
+  }
+}
+
+async function handleVolcanoVideoTaskRetry(req, res, owner) {
+  const id = decodeURIComponent(req.url.match(/^\/workbench\/volcano-video\/tasks\/([^/?]+)\/retry/)?.[1] || "");
+  const task = taskStore.get(id);
+  if (!isVolcanoVideoTask(task) || !ownsTask(task, owner)) return sendJson(res, 404, { message: "视频任务不存在。" });
+  if (!canUseVolcanoVideo(owner)) return sendJson(res, 403, { message: "你尚未获得火山官方视频的使用权限。" });
+  if (!String(process.env.CME_SEEDANCE_API_KEY || "").trim()) return sendJson(res, 503, { message: "官方视频服务尚未配置，请联系管理员。" });
+  if (task.resumeAvailable && task.providerTaskId) {
+    const resumed = patchTaskAndUsage(task.id, { status: "queued", error: "", warning: "" });
+    taskScheduler.enqueue(resumed);
+    sendJson(res, 202, { task: publicTask(resumed) });
+    return;
+  }
+  if (task.submissionUncertain) return sendJson(res, 409, { message: "上游提交状态不确定，不能直接重试以免重复生成。" });
+  if (task.retryable === false) return sendJson(res, 409, { message: "该任务无法安全重试，请新建一个任务。" });
+  try {
+    const normalized = normalizeVolcanoVideoInput(task.input);
+    const idempotencyKey = randomBytes(18).toString("base64url");
+    const fingerprint = volcanoVideoFingerprint(normalized);
+    const queued = enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint, task.id);
+    sendJson(res, queued.created ? 202 : 200, { task: publicTask(queued.task) });
+  } catch (error) {
+    sendJson(res, Number(error?.statusCode || 400), { message: error instanceof Error ? error.message : "无法重试视频任务。" });
+  }
+}
+
 function handleTasksList(res, owner) {
-  sendJson(res, 200, { tasks: taskStore.list().filter((task) => !task.suiteId && task.kind !== "suite" && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicTask) });
+  sendJson(res, 200, { tasks: taskStore.list().filter((task) => !task.suiteId && task.kind !== "suite" && !isVolcanoVideoTask(task) && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicTask) });
 }
 
 function ownsTask(task, owner) {
@@ -1944,6 +2206,7 @@ function ownsTask(task, owner) {
 function handleTaskRetry(req, res, owner) {
   const id = decodeURIComponent(req.url.match(/^\/workbench\/tasks\/([^/]+)\/retry/)?.[1] || "");
   const task = taskStore.get(id);
+  if (isVolcanoVideoTask(task)) return sendJson(res, 404, { message: "任务不存在。" });
   if (task && !ownsTask(task, owner)) return sendJson(res, 404, { message: "Task not found." });
   if (!task || task.owner !== owner.username) return sendJson(res, 404, { message: "任务不存在。" });
   const retry = createTaskAndUsage({ id: taskId(), owner, kind: task.kind, expectedPredictionCount: task.expectedPredictionCount || (task.kind === "video" ? 1 : Math.max(1, Math.min(8, Number(task.input?.count) || 1))), status: "queued", input: task.input, results: [], error: "", predictionId: null, predictionIds: [], retryOf: task.id });
@@ -1954,6 +2217,7 @@ function handleTaskRetry(req, res, owner) {
 function handleTaskCancel(req, res, owner) {
   const id = decodeURIComponent(req.url.match(/^\/workbench\/tasks\/([^/]+)\/cancel/)?.[1] || "");
   const task = taskStore.get(id);
+  if (isVolcanoVideoTask(task)) return sendJson(res, 404, { message: "任务不存在。" });
   if (task && !ownsTask(task, owner)) return sendJson(res, 404, { message: "Task not found." });
   if (!task || task.owner !== owner.username) return sendJson(res, 404, { message: "任务不存在。" });
   const status = task.status === "queued" ? "cancelled" : "cancel_requested";
@@ -2037,7 +2301,7 @@ async function handleCreateUser(req, res) {
       sendJson(res, 409, { message: "That username already exists." });
       return;
     }
-    const user = { username, accountId: randomBytes(16).toString("hex"), passwordHash: hashPassword(password), role, createdAt: new Date().toISOString(), lastLoginAt: null };
+    const user = { username, accountId: randomBytes(16).toString("hex"), passwordHash: hashPassword(password), role, volcanoVideoEnabled: role === "admin", createdAt: new Date().toISOString(), lastLoginAt: null };
     store.users.push(user);
     writeUsersStore(store);
     sendJson(res, 201, { user: publicUser(user) });
@@ -2068,6 +2332,34 @@ function handleDeleteUser(req, res) {
   store.users = store.users.filter((item) => item.username !== username);
   writeUsersStore(store);
   sendJson(res, 200, { ok: true });
+}
+
+async function handleVolcanoVideoAccessUpdate(req, res) {
+  if (!requireAdmin(req, res)) return;
+  const username = decodeURIComponent(req.url.match(/^\/admin\/users\/([^/?]+)\/volcano-video-access$/)?.[1] || "");
+  const store = usersStore();
+  const target = store.users.find((user) => user.username === username);
+  if (!target) {
+    sendJson(res, 404, { message: "用户不存在。" });
+    return;
+  }
+  if (target.role === "admin") {
+    sendJson(res, 409, { message: "管理员默认拥有火山官方视频权限。" });
+    return;
+  }
+  try {
+    const body = await readJsonBody(req);
+    if (typeof body?.enabled !== "boolean") {
+      sendJson(res, 400, { message: "请提供 enabled 布尔值。" });
+      return;
+    }
+    const updated = withVolcanoVideoAccess(target, body.enabled);
+    store.users = store.users.map((user) => user.username === target.username ? updated : user);
+    writeUsersStore(store);
+    sendJson(res, 200, { user: publicUser(updated) });
+  } catch {
+    sendJson(res, 400, { message: "无法更新火山官方视频权限。" });
+  }
 }
 
 function currentUsageSummary(range = null) {
@@ -2444,6 +2736,11 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
+  if (req.url?.match(/^\/admin\/users\/[^/?]+\/volcano-video-access$/) && req.method === "PATCH") {
+    void handleVolcanoVideoAccessUpdate(req, res);
+    return;
+  }
+
   if (req.url?.startsWith("/admin/users/") && req.method === "DELETE") {
     handleDeleteUser(req, res);
     return;
@@ -2464,6 +2761,46 @@ const httpServer = createServer((req, res) => {
   if (req.url === "/wavespeed/upload-media" && req.method === "POST") {
     if (!requireUser(req, res)) return;
     void handleUploadMedia(req, res);
+    return;
+  }
+
+  if (req.url === "/workbench/volcano-video/capabilities" && req.method === "GET") {
+    handleVolcanoVideoCapabilities(req, res);
+    return;
+  }
+
+  if (req.url === "/workbench/volcano-video/tasks" && req.method === "GET") {
+    const user = requireVolcanoVideoUser(req, res);
+    if (user) handleVolcanoVideoTaskList(res, user);
+    return;
+  }
+
+  if (req.url === "/workbench/volcano-video/tasks" && req.method === "POST") {
+    void handleVolcanoVideoTaskCreate(req, res);
+    return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/tasks\/[^/?]+\/cancel$/) && req.method === "POST") {
+    const user = requireVolcanoVideoUser(req, res);
+    if (user) void handleVolcanoVideoTaskCancel(req, res, user);
+    return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/tasks\/[^/?]+\/retry$/) && req.method === "POST") {
+    const user = requireVolcanoVideoUser(req, res);
+    if (user) void handleVolcanoVideoTaskRetry(req, res, user);
+    return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/tasks\/[^/?]+\/media$/) && req.method === "GET") {
+    const user = requireVolcanoVideoUser(req, res);
+    if (user) handleVolcanoVideoMedia(req, res, user);
+    return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/tasks\/[^/?]+$/) && req.method === "GET") {
+    const user = requireVolcanoVideoUser(req, res);
+    if (user) handleVolcanoVideoTaskGet(req, res, user);
     return;
   }
 
@@ -2685,8 +3022,8 @@ httpServer.on("clientError", (error, socket) => {
   socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
 });
 
-httpServer.listen(port, "0.0.0.0", () => {
-  console.log(`AI image workbench listening on http://0.0.0.0:${port}`);
+httpServer.listen(port, host, () => {
+  console.log(`AI image workbench listening on http://${host}:${port}`);
 });
 
 for (const task of taskStore.list().filter((item) => !item.suiteId)) {

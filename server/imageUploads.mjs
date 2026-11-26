@@ -182,7 +182,12 @@ export function purgeExpiredStagedUploads({
 
 export function publicTask(task) {
   const clone = JSON.parse(JSON.stringify(task));
-  for (const key of ["owner", "accountId", "predictionId", "predictionIds", "predictionSettlements", "billingRecords", "amountUsd", "billingSync", "expectedPredictionCount"]) delete clone[key];
+    for (const key of ["owner", "accountId", "predictionId", "predictionIds", "predictionSettlements", "billingRecords", "amountUsd", "billingSync", "expectedPredictionCount", "providerTaskId", "providerResponse", "providerVideoUrl", "submissionStartedAt"]) delete clone[key];
+  if (clone.input && typeof clone.input === "object") {
+    delete clone.input.idempotencyKey;
+    delete clone.input.requestFingerprint;
+    if (clone.input.firstFrameImage) clone.input.firstFrameImage = publicImageMetadata(clone.input.firstFrameImage);
+  }
   if (clone.error === "fetch failed") clone.error = "WaveSpeedAI 上游网络连接暂时中断，请稍后重试。";
   if (Array.isArray(clone?.input?.images)) clone.input.images = clone.input.images.map(publicImageMetadata);
   return clone;

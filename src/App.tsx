@@ -22,6 +22,8 @@ import { createCutoutTask, loadCutoutTasks, type CutoutBackgroundMode, type Cuto
 import { createProductSuite, createProductSuitePromptSet, deleteProductSuitePromptSet, loadProductSuitePromptSets, loadProductSuites, previewProductSuitePrompts, productSuiteZipUrl, recoverProductSuiteBackground as recoverProductSuiteBackgroundApi, retryProductSuiteItem, updateProductSuitePromptSet, updateProductSuitePrompts } from "./lib/productSuiteApi";
 import { prepareProductSuiteImage } from "./lib/productSuiteImageCompression";
 import { VideoRemixWorkspace } from "./VideoRemixWorkspace";
+import { VolcanoVideoWorkspace } from "./VolcanoVideoWorkspace";
+import type { WorkbenchUser } from "./authApi";
 import type { ProductSuite, ProductSuiteAgeRange, ProductSuiteBodyType, ProductSuiteGender, ProductSuiteHairColor, ProductSuiteHairStyle, ProductSuiteMedia, ProductSuiteModel, ProductSuiteModelAppearance, ProductSuitePromptSet, ProductSuiteSkinTone, ProductSuiteSlot } from "./productSuiteTypes";
 import { maxVideoReferenceImages, orderedVideoReferences, supportsVideoEndFrame } from "../shared/videoFramePolicy";
 import { createLatestRequestGuard, type LatestRequestGuard } from "../shared/latestRequestGuard";
@@ -394,7 +396,7 @@ function createVideoDraft(): VideoDraft {
   return { id: createId(), modelId: "seedance-2-mini-image-to-video", prompt: "", startImage: null, endImage: null, motionVideo: null, status: "idle", error: "" };
 }
 
-function App() {
+function App({ user }: { user: WorkbenchUser }) {
   const [provider, setProvider] = useState<ProviderId>("image2");
   const [nanoModel, setNanoModel] = useState<NanoModelId>(DEFAULT_IMAGE2_MODEL);
   const [aspectRatio, setAspectRatio] = useState("9:16");
@@ -402,7 +404,7 @@ function App() {
   const [resolution, setResolution] = useState<Resolution>("2k");
   const [quality, setQuality] = useState<Quality>("medium");
   const [tasks, setTasks] = useState<ImageTask[]>([]);
-  const [creationKind, setCreationKind] = useState<"image" | "video" | "cutout" | "print" | "suite" | "remix">("image");
+  const [creationKind, setCreationKind] = useState<"image" | "video" | "official-video" | "cutout" | "print" | "suite" | "remix">("image");
   const [cutoutTasks, setCutoutTasks] = useState<CutoutTask[]>([]);
   const [cutoutImage, setCutoutImage] = useState<UploadedImage | null>(null);
   const [cutoutPrompt, setCutoutPrompt] = useState("main product");
@@ -1375,7 +1377,7 @@ function App() {
     ? tasks.filter((task) => task.preset === "print-extraction")
     : tasks.filter((task) => task.preset !== "print-extraction");
 
-  const creationTitle = creationKind === "image" ? "图片创作" : creationKind === "video" ? "视频创作" : creationKind === "print" ? "印花提取" : creationKind === "suite" ? "商品套图" : creationKind === "remix" ? "视频再生" : "产品抠图";
+  const creationTitle = creationKind === "image" ? "图片创作" : creationKind === "video" ? "视频创作" : creationKind === "official-video" ? "火山官方视频" : creationKind === "print" ? "印花提取" : creationKind === "suite" ? "商品套图" : creationKind === "remix" ? "视频再生" : "产品抠图";
 
   return (
     <main className={`app-shell creation-${creationKind}`}>
@@ -1384,6 +1386,7 @@ function App() {
         <nav className="workbench-nav" aria-label="创作类型">
           <button className={creationKind === "image" ? "active" : ""} aria-pressed={creationKind === "image"} onClick={() => setCreationKind("image")} type="button">图片创作</button>
           <button className={creationKind === "video" ? "active" : ""} aria-pressed={creationKind === "video"} onClick={() => setCreationKind("video")} type="button">视频创作</button>
+          {user.volcanoVideoEnabled && <button className={creationKind === "official-video" ? "active" : ""} aria-pressed={creationKind === "official-video"} onClick={() => setCreationKind("official-video")} type="button">火山官方视频</button>}
           <button className={creationKind === "cutout" ? "active" : ""} aria-pressed={creationKind === "cutout"} onClick={() => setCreationKind("cutout")} type="button">产品抠图</button>
           <button className={creationKind === "print" ? "active" : ""} aria-pressed={creationKind === "print"} onClick={() => setCreationKind("print")} type="button">印花提取</button>
           <button className={creationKind === "suite" ? "active" : ""} aria-pressed={creationKind === "suite"} onClick={() => setCreationKind("suite")} type="button">商品套图</button>
@@ -1393,12 +1396,12 @@ function App() {
       </header>
       <div className={`workbench-layout ${creationKind === "image" ? "image-workbench-layout" : ""}`}>
         <div className="workbench-main">
-          {creationKind !== "remix" && <header className="topbar page-heading">
+          {creationKind !== "remix" && creationKind !== "official-video" && <header className="topbar page-heading">
             <div><p className="eyebrow">AI Workbench</p><h1>{creationTitle}</h1><span className="page-subtitle">多任务并行创作，结果统一管理</span></div>
             <div className="status-strip"><span>{tasks.length + videoTasks.length + cutoutTasks.length}/{MAX_TASKS} 个任务</span><span>{resultCount} 张结果图</span><span>运行中 {activeImageCount + activeVideoCount}</span></div>
           </header>}
 
-      {creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "image" ? <section className="image-batch-desk">
+      {creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace /> : creationKind === "image" ? <section className="image-batch-desk">
         <div className="batch-heading">
           <div>
             <p className="eyebrow">Batch</p>

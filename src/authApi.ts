@@ -3,6 +3,7 @@ export type WorkbenchRole = "admin" | "user";
 export interface WorkbenchUser {
   username: string;
   role: WorkbenchRole;
+  volcanoVideoEnabled?: boolean;
   createdAt?: string;
   lastLoginAt?: string | null;
 }
@@ -82,6 +83,13 @@ export async function createUser(username: string, password: string, role: Workb
 
 export async function deleteUser(username: string) {
   await request(`/admin/users/${encodeURIComponent(username)}`, { method: "DELETE" });
+}
+
+export async function setVolcanoVideoAccess(username: string, enabled: boolean): Promise<WorkbenchUser> {
+  return (await request(`/admin/users/${encodeURIComponent(username)}/volcano-video-access`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  })).user;
 }
 
 export async function getUsageSummary(range?: { from: string; to: string; groupBy: "day" | "week" | "month" }): Promise<UsageSummary> {
