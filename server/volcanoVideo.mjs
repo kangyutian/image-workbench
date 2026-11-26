@@ -29,6 +29,7 @@ export function normalizeVolcanoVideoInput(input = {}) {
       ...(Number.isFinite(Number(image.size)) && Number(image.size) > 0 ? { size: Number(image.size) } : {}),
     };
   }
+  if (Array.isArray(input.referenceImages)) defaults.referenceImages = input.referenceImages.map(image => ({ stagedUploadId: String(image?.stagedUploadId || ""), stagedPath: String(image?.stagedPath || ""), fileName: String(image?.fileName || ""), mimeType: String(image?.mimeType || ""), size: Number(image?.size || 0) }));
   if (RATIOS.has(input.ratio)) defaults.ratio = input.ratio;
   if (RESOLUTIONS.has(input.resolution)) defaults.resolution = input.resolution;
   if (input.duration !== undefined && input.duration !== null && input.duration !== "") defaults.duration = Number(input.duration);
@@ -59,10 +60,18 @@ export function validateVolcanoVideoInput(input = {}) {
       errors.push("首帧图片必须大于 0 且小于 30MB。");
     }
   }
+  if (input.referenceImages !== undefined) {
+    if (!Array.isArray(input.referenceImages) || input.referenceImages.length > 5) errors.push("参考图片最多上传 5 张。");
+    else {
+      if (input.firstFrameImage && input.referenceImages.length) errors.push("首帧和参考图不能同时使用。");
+      if (input.referenceImages.some(image => !image || !/^[A-Za-z0-9_-]{1,100}$/.test(String(image.stagedUploadId || "")) || !String(image.mimeType || "").startsWith("image/") || !Number.isFinite(Number(image.size)) || Number(image.size) <= 0 || Number(image.size) >= 30 * 1024 * 1024)) errors.push("参考图片无效，请重新上传。");
+      if (input.referenceImages.reduce((total, image) => total + Number(image?.size || 0), 0) > 40 * 1024 * 1024) errors.push("参考图片合计不能超过 40MB。");
+    }
+  }
   return errors;
 }
 
-export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstFrameDataUrl = "") {
+export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstFrameDataUrl = "", referenceDataUrls = []) {
   const normalized = normalizeVolcanoVideoInput(input);
   const errors = validateVolcanoVideoInput(input);
   if (errors.length) throw new Error(errors[0]);
@@ -74,6 +83,8 @@ export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstF
   if (firstFrameDataUrl) {
     content.push({ type: "image_url", image_url: { url: firstFrameDataUrl }, role: "first_frame" });
   }
+  if ((normalized.referenceImages || []).length !== referenceDataUrls.length || referenceDataUrls.some(url => !/^data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(url))) throw new Error("参考图片数据无效，请重新上传。");
+  for (const url of referenceDataUrls) content.push({ type: "image_url", image_url: { url }, role: "reference_image" });
   const payload = {
     model: normalized.model,
     content,

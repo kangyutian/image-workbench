@@ -25,6 +25,7 @@ export interface VolcanoVideoInput {
   duration: number;
   generateAudio: boolean;
   firstFrameImage?: VolcanoVideoStagedImage;
+  referenceImages?: VolcanoVideoStagedImage[];
 }
 
 export interface VolcanoVideoTask {

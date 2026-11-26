@@ -2046,9 +2046,12 @@ function enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint,
         store: stagedUploadStore,
       })[0]
     : null;
+  const references = normalized.referenceImages || [];
+  const referenceImages = retryOf ? references : claimStagedUploadReferences(references, { owner: ownerInfo.username, accountId: ownerInfo.accountId, taskId: id, store: stagedUploadStore });
   const input = {
     ...normalized,
     ...(firstFrameImage ? { firstFrameImage } : {}),
+    referenceImages,
     kind: "video",
     provider: "volcano-official",
     modelId: normalized.model,
@@ -2069,6 +2072,7 @@ async function handleVolcanoVideoTaskCreate(req, res) {
   try {
     const body = await readJsonBody(req);
     const normalized = normalizeVolcanoVideoInput(body);
+    if (normalized.referenceImages?.some(image => image.stagedPath)) throw Object.assign(new Error("请重新上传参考图片。"), { statusCode: 400 });
     const errors = validateVolcanoVideoInput(body);
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
     const idempotencyKey = String(body?.idempotencyKey || "").trim();

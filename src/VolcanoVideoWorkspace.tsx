@@ -19,13 +19,13 @@ const MAX_FIRST_FRAME_BYTES = 30 * 1024 * 1024;
 
 function readFirstFrameImage(file: File): Promise<VolcanoVideoImageUpload> {
   if (!file.type.startsWith("image/")) return Promise.reject(new Error("请选择图片文件。"));
-  if (file.size <= 0 || file.size >= MAX_FIRST_FRAME_BYTES) return Promise.reject(new Error("首帧图片必须大于 0 且小于 30MB。"));
+  if (file.size <= 0 || file.size >= MAX_FIRST_FRAME_BYTES) return Promise.reject(new Error("参考图片必须大于 0 且小于 30MB。"));
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error("首帧图片读取失败，请重新选择。"));
+    reader.onerror = () => reject(new Error("参考图片读取失败，请重新选择。"));
     reader.onload = () => {
       if (typeof reader.result !== "string" || !reader.result.startsWith("data:image/")) {
-        reject(new Error("无法识别这张首帧图片，请换一张图片后重试。"));
+        reject(new Error("无法识别这张参考图片，请换一张图片后重试。"));
         return;
       }
       resolve({ fileName: file.name, mimeType: file.type, size: file.size, dataUrl: reader.result });
@@ -66,7 +66,7 @@ export function VolcanoVideoWorkspace() {
   const [resolution, setResolution] = useState("720p");
   const [duration, setDuration] = useState(5);
   const [generateAudio, setGenerateAudio] = useState(true);
-  const [firstFrameImage, setFirstFrameImage] = useState<VolcanoVideoImageUpload | null>(null);
+  const [referenceImages, setReferenceImages] = useState<VolcanoVideoImageUpload[]>([]);
   const [readingImage, setReadingImage] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -114,9 +114,6 @@ export function VolcanoVideoWorkspace() {
     if (duration > maxDuration) setDuration(maxDuration);
   }, [model, duration]);
 
-  useEffect(() => {
-    if (model === "doubao-seedance-2.5" && firstFrameImage && ratio !== "adaptive") setRatio("adaptive");
-  }, [model, firstFrameImage, ratio]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -124,9 +121,7 @@ export function VolcanoVideoWorkspace() {
     setSubmitting(true);
     setError("");
     try {
-      const stagedImage: VolcanoVideoStagedImage | undefined = firstFrameImage
-        ? await stageVolcanoVideoImage(firstFrameImage)
-        : undefined;
+      const stagedImages: VolcanoVideoStagedImage[] = await Promise.all(referenceImages.map(stageVolcanoVideoImage));
       const input: VolcanoVideoInput = {
         model,
         prompt,
@@ -134,12 +129,12 @@ export function VolcanoVideoWorkspace() {
         resolution,
         duration,
         generateAudio,
-        ...(stagedImage ? { firstFrameImage: stagedImage } : {}),
+        referenceImages: stagedImages,
       };
       const task = await createVolcanoVideoTask(input);
       setTasks((current) => [task, ...current.filter((item) => item.id !== task.id)]);
       setPrompt("");
-      setFirstFrameImage(null);
+      setReferenceImages([]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "无法创建视频任务。");
     } finally {
@@ -191,7 +186,7 @@ export function VolcanoVideoWorkspace() {
         <label className="field"><span>模型</span><select value={model} onChange={(event) => setModel(event.target.value as VolcanoVideoModelId)}>
           {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.endsWith("2.5") ? "Seedance 2.5" : "Seedance 2.0", minDuration: 4, maxDuration: id.endsWith("2.5") ? 30 : 15 }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>
-        <label className="field"><span>比例</span><select value={ratio} disabled={model === "doubao-seedance-2.5" && Boolean(firstFrameImage)} onChange={(event) => setRatio(event.target.value)}>
+        <label className="field"><span>比例</span><select value={ratio} onChange={(event) => setRatio(event.target.value)}>
           {(capabilities?.ratios || Object.keys(RATIO_LABELS)).map((value) => <option key={value} value={value}>{RATIO_LABELS[value] || value}</option>)}
         </select></label>
         <label className="field"><span>时长</span><select value={duration} onChange={(event) => setDuration(Number(event.target.value))}>
@@ -203,28 +198,25 @@ export function VolcanoVideoWorkspace() {
         <label className="volcano-audio-toggle"><input type="checkbox" checked={generateAudio} onChange={(event) => setGenerateAudio(event.target.checked)} /><span><strong>生成音频</strong><small>同步生成对白、音效和配乐</small></span></label>
       </div>
       <label className="field volcano-prompt-field"><span>提示词</span><textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} maxLength={2000} rows={5} placeholder="描述主体、镜头运动、节奏与氛围" required /></label>
-      <section className="volcano-video-image-field" aria-label="首帧图片">
-        <div className="volcano-video-image-heading"><div><strong>首帧图片（可选）</strong><span>上传后，视频会从这张图片开始生成；不上传则按提示词生成。</span></div>
-          <input ref={firstFrameInputRef} type="file" accept="image/*" hidden onChange={(event) => {
-            const file = event.target.files?.[0];
+      <section className="volcano-video-image-field" aria-label="参考图片">
+        <div className="volcano-video-image-heading"><div><strong>参考图片（可选，最多 5 张）</strong><span>可在提示词中用“图片1、图片2”说明每张图的用途。</span></div>
+          <input ref={firstFrameInputRef} type="file" accept="image/*" multiple hidden onChange={(event) => {
+            const files = Array.from(event.target.files || []);
             event.currentTarget.value = "";
-            if (!file) return;
-            setReadingImage(true);
-            setError("");
-            void readFirstFrameImage(file).then(setFirstFrameImage).catch((cause) => {
-              setError(cause instanceof Error ? cause.message : "首帧图片读取失败。");
-            }).finally(() => setReadingImage(false));
+            if (!files.length) return;
+            if (referenceImages.length + files.length > 5) { setError("参考图片最多上传 5 张。"); return; }
+            if (referenceImages.reduce((sum, image) => sum + image.size, 0) + files.reduce((sum, file) => sum + file.size, 0) > 40 * 1024 * 1024) { setError("参考图片合计不能超过 40MB。"); return; }
+            setReadingImage(true); setError("");
+            void Promise.all(files.map(readFirstFrameImage)).then(images => setReferenceImages(current => [...current, ...images])).catch(cause => setError(cause instanceof Error ? cause.message : "参考图片读取失败。")).finally(() => setReadingImage(false));
           }} />
-          {!firstFrameImage && <button className="secondary" type="button" disabled={readingImage || submitting} onClick={() => firstFrameInputRef.current?.click()}>
-            {readingImage ? <Loader2 className="spin" size={16} /> : <ImagePlus size={16} />}{readingImage ? "正在读取" : "添加图片"}
-          </button>}
+          <button className="secondary" type="button" disabled={readingImage || submitting || referenceImages.length >= 5} onClick={() => firstFrameInputRef.current?.click()}><ImagePlus size={16} />添加图片（{referenceImages.length}/5）</button>
         </div>
-        {firstFrameImage ? <div className="volcano-video-image-preview">
-          <img src={firstFrameImage.dataUrl} alt="视频首帧预览" />
-          <div><strong>{firstFrameImage.fileName}</strong><span>{formatImageSize(firstFrameImage.size)} · 将作为 Seedance 首帧</span></div>
-          <button className="secondary" type="button" disabled={submitting || readingImage} onClick={() => firstFrameInputRef.current?.click()}><ImagePlus size={15} />替换</button>
-          <button className="ghost" type="button" disabled={submitting} onClick={() => setFirstFrameImage(null)} aria-label="移除首帧图片"><X size={16} />移除</button>
-        </div> : <p className="volcano-video-image-help">支持常见图片格式，文件需小于 30MB。Seedance 2.5 首帧会自动匹配图片比例。</p>}
+        {referenceImages.map((image, index) => <div className="volcano-video-image-preview" key={index}>
+          <img src={image.dataUrl} alt={`参考图片 ${index + 1}`} />
+          <div><strong>图片{index + 1}：{image.fileName}</strong><span>{formatImageSize(image.size)}</span></div>
+          <button className="ghost" type="button" disabled={submitting || readingImage} onClick={() => setReferenceImages(current => current.filter((_, i) => i !== index))} aria-label={`移除图片${index + 1}`}><X size={16} />移除</button>
+        </div>)}
+        <p className="volcano-video-image-help">单张小于 30MB，合计不超过 40MB。</p>
       </section>
       <footer className="volcano-video-form-footer"><span>{modelInfo ? `${modelInfo.minDuration}–${modelInfo.maxDuration} 秒` : "Seedance 视频生成"} · {prompt.length}/2000</span>
         <button className="primary" type="submit" disabled={submitting || readingImage || !capabilities?.configured || !prompt.trim()}>
@@ -240,6 +232,7 @@ export function VolcanoVideoWorkspace() {
           <div className="volcano-video-task-info">
             <div className="volcano-video-task-meta"><span className={`status-pill status-${task.status === "done" ? "done" : task.status === "error" ? "error" : task.status === "cancelled" ? "cancelled" : "running"}`}>{statusLabel(task.status)}</span><strong>{task.input.model === "doubao-seedance-2.5" ? "Seedance 2.5" : "Seedance 2.0"}</strong><time>{formatDate(task.createdAt)}</time></div>
             <p className="volcano-video-task-prompt">{task.input.prompt}</p>
+            {!!task.input.referenceImages?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />参考图片：{task.input.referenceImages.map(image => image.fileName || "已上传").join("、")}</p>}
             {task.input.firstFrameImage && <p className="volcano-video-task-image"><ImagePlus size={14} />首帧图片：{task.input.firstFrameImage.fileName || "已上传"}</p>}
             <span className="volcano-video-task-settings">{RATIO_LABELS[task.input.ratio] || task.input.ratio} · {task.input.duration === -1 ? "智能时长" : `${task.input.duration} 秒`} · {task.input.resolution} · {task.input.generateAudio ? "有声" : "无声"}</span>
             {task.error && <p className="volcano-video-task-error">{task.error}</p>}
