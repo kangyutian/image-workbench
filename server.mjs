@@ -2109,7 +2109,7 @@ function handleVolcanoVideoTaskGet(req, res, owner) {
 }
 
 function handleVolcanoVideoMedia(req, res, owner) {
-  const id = decodeURIComponent(req.url.match(/^\/workbench\/volcano-video\/tasks\/([^/?]+)\/media$/)?.[1] || "");
+  const id = decodeURIComponent(new URL(req.url, "http://localhost").pathname.match(/^\/workbench\/volcano-video\/tasks\/([^/?]+)\/media$/)?.[1] || "");
   const task = taskStore.get(id);
   if (!isVolcanoVideoTask(task) || !ownsTask(task, owner) || task.status !== "done") return sendJson(res, 404, { message: "视频结果不存在。" });
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) return sendJson(res, 404, { message: "视频结果不存在。" });
@@ -2146,7 +2146,7 @@ function handleVolcanoVideoMedia(req, res, owner) {
       "content-length": end - start + 1,
       "accept-ranges": "bytes",
       ...(status === 206 ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
-      "cache-control": "private, max-age=3600",
+      "cache-control": "private, no-store",
       "x-content-type-options": "nosniff",
     });
     createReadStream(path, { start, end }).pipe(res);
@@ -2796,7 +2796,7 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
-  if (req.url?.match(/^\/workbench\/volcano-video\/tasks\/[^/?]+\/media$/) && req.method === "GET") {
+  if (req.url?.match(/^\/workbench\/volcano-video\/tasks\/[^/?]+\/media(?:\?[^#]*)?$/) && req.method === "GET") {
     const user = requireVolcanoVideoUser(req, res);
     if (user) handleVolcanoVideoMedia(req, res, user);
     return;

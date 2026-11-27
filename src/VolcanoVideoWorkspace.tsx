@@ -241,10 +241,10 @@ export function VolcanoVideoWorkspace() {
             <div className="volcano-video-task-actions">
               {(task.status === "queued" || task.status === "running") && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void cancel(task)}><X size={15} />取消</button>}
               {task.status === "error" && !task.submissionUncertain && (task.resumeAvailable || task.retryable !== false) && <button className="secondary" type="button" disabled={busyTaskId === task.id || activeTasks} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
-              {task.results[0]?.url && <a className="secondary" href={task.results[0].url} download><Download size={15} />下载视频</a>}
+              {task.results[0]?.url && <a className="secondary" href={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} download><Download size={15} />下载视频</a>}
             </div>
           </div>
-          {task.results[0]?.url ? <video className="volcano-video-player" src={task.results[0].url} controls preload="metadata" playsInline /> : <div className="volcano-video-output"><Video size={25} /><span>{task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
+          {task.results[0]?.url ? <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls preload="metadata" playsInline /> : <div className="volcano-video-output"><Video size={25} /><span>{task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
         </article>)}
       </div>}
     </section>
