@@ -48,7 +48,7 @@ export function createVolcanoVideoResultStore({
   lookupImpl = lookup,
   maxBytes = 750 * 1024 * 1024,
   maxStorageBytes = 15 * 1024 * 1024 * 1024,
-  timeoutMs = 10 * 60 * 1000,
+  timeoutMs = 45 * 60 * 1000,
 } = {}) {
   if (!root) throw new Error("A result storage directory is required.");
   if (typeof fetchImpl !== "function") throw new Error("A Fetch implementation is required.");
