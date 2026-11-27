@@ -1,12 +1,29 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { execFile } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+import ffmpegPath from "ffmpeg-static";
+import ffprobeStatic from "ffprobe-static";
 
 const MAX_REDIRECTS = 3;
 const RESULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const execFileAsync = promisify(execFile);
+const ffprobePath = ffprobeStatic?.path;
+
+async function ensureBrowserCompatibleVideo(path, outputPath, timeoutMs) {
+  if (!ffprobePath || !ffmpegPath) throw new Error("Video compatibility tools are unavailable on the server.");
+  const { stdout } = await execFileAsync(ffprobePath, ["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json", path], { timeout: 60_000, maxBuffer: 1024 * 1024 });
+  const streams = JSON.parse(stdout).streams || [];
+  const video = streams.find((stream) => stream.codec_type === "video");
+  if (!video) throw new Error("Seedance result contains no video stream.");
+  if (String(video.codec_name).toLowerCase() === "h264") return false;
+  await execFileAsync(ffmpegPath, ["-y", "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-tag:v", "avc1", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", outputPath], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+  return true;
+}
 
 function isPublicAddress(address) {
   const family = isIP(address);
@@ -83,7 +100,8 @@ export function createVolcanoVideoResultStore({
       if (!response.body) throw new Error("Seedance returned an empty video file.");
 
       const destination = join(root, `${id}.mp4`);
-      const temporary = join(root, `${id}.${process.pid}.${Date.now()}.tmp`);
+      const temporary = join(root, `${id}.${process.pid}.${Date.now()}.download.tmp`);
+      const compatible = join(root, `${id}.${process.pid}.${Date.now()}.compatible.tmp`);
       let bytes = 0;
       const limiter = new Transform({
         transform(chunk, _encoding, callback) {
@@ -94,9 +112,14 @@ export function createVolcanoVideoResultStore({
       try {
         await pipeline(Readable.fromWeb(response.body), limiter, createWriteStream(temporary, { flags: "wx", mode: 0o600 }));
         if (bytes === 0) throw new Error("Seedance returned an empty video file.");
-        renameSync(temporary, destination);
+        const transcoded = await ensureBrowserCompatibleVideo(temporary, compatible, timeoutMs);
+        const source = transcoded ? compatible : temporary;
+        if (statSync(source).size > maxBytes) throw new Error("Browser-compatible Seedance video exceeds the local storage size limit.");
+        renameSync(source, destination);
+        if (existsSync(temporary)) unlinkSync(temporary);
       } catch (error) {
         try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* Keep the original storage error. */ }
+        try { if (existsSync(compatible)) unlinkSync(compatible); } catch { /* Keep the original storage error. */ }
         throw error;
       }
       return `/workbench/volcano-video/tasks/${encodeURIComponent(id)}/media`;
@@ -110,7 +133,7 @@ export function pruneVolcanoVideoResults({ root, maxAgeMs = RESULT_RETENTION_MS,
   if (!root || !existsSync(root)) return 0;
   let removed = 0;
   for (const name of readdirSync(root)) {
-    if (!/^(?:[A-Za-z0-9_-]{1,100}\.mp4|[A-Za-z0-9_-]{1,100}\.\d+\.\d+\.tmp)$/.test(name)) continue;
+    if (!/^(?:[A-Za-z0-9_-]{1,100}\.mp4|[A-Za-z0-9_-]{1,100}\.\d+\.\d+(?:\.(?:download|compatible))?\.tmp)$/.test(name)) continue;
     const path = join(root, name);
     try {
       const retention = name.endsWith(".tmp") ? 24 * 60 * 60 * 1000 : maxAgeMs;
