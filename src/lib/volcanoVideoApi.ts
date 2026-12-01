@@ -1,4 +1,4 @@
-export type VolcanoVideoModelId = "doubao-seedance-2.0" | "doubao-seedance-2.0-mini" | "doubao-seedance-2.5" | "doubao-seedance-2.5-flash";
+export type VolcanoVideoModelId = "doubao-seedance-2.0" | "doubao-seedance-2.0-fast" | "doubao-seedance-2.0-mini" | "doubao-seedance-2.5" | "doubao-seedance-2.5-flash";
 export type VolcanoVideoStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
 export interface VolcanoVideoImageUpload {

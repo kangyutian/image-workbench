@@ -47,7 +47,7 @@ function formatImageSize(size: number) {
   return size >= 1024 * 1024 ? `${(size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
 }
 
-const MODEL_IDS: VolcanoVideoModelId[] = ["doubao-seedance-2.0", "doubao-seedance-2.0-mini", "doubao-seedance-2.5", "doubao-seedance-2.5-flash"];
+const MODEL_IDS: VolcanoVideoModelId[] = ["doubao-seedance-2.0", "doubao-seedance-2.0-fast", "doubao-seedance-2.0-mini", "doubao-seedance-2.5", "doubao-seedance-2.5-flash"];
 const RATIO_LABELS: Record<string, string> = {
   adaptive: "自动适配",
   "16:9": "16:9 横屏",
@@ -349,7 +349,7 @@ export function VolcanoVideoWorkspace() {
           setModel(next);
           if (nextModel && !nextModel.resolutions.includes(resolution)) setResolution("720p");
         }}>
-        {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.replace("doubao-", "").replace(/-/g, " "), minDuration: 4, maxDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxImages: id.endsWith("2.5") ? 30 : id.endsWith("flash") ? 10 : 9, maxVideos: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, maxAudios: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, resolutions: id.endsWith("mini") || id.endsWith("flash") ? ["480p", "720p"] : ["480p", "720p", "1080p"] }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+        {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.replace("doubao-", "").replace(/-/g, " "), minDuration: 4, maxDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxImages: id.endsWith("2.5") ? 30 : id.endsWith("flash") ? 10 : 9, maxVideos: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, maxAudios: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, resolutions: id.endsWith("mini") || id.endsWith("flash") || id.endsWith("fast") ? ["480p", "720p"] : ["480p", "720p", "1080p"] }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>
         <label className="field"><span>比例</span><select value={ratio} onChange={(event) => setRatio(event.target.value)}>
           {(capabilities?.ratios || Object.keys(RATIO_LABELS)).map((value) => <option key={value} value={value}>{RATIO_LABELS[value] || value}</option>)}

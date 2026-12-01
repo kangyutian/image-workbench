@@ -2,6 +2,7 @@ export const VOLCANO_VIDEO_API_BASE_URL = "https://zhenze-huhehaote.cmecloud.cn"
 export const VOLCANO_VIDEO_MODELS = Object.freeze({
   // Keep stable application IDs for stored tasks; send the provider's current versioned IDs.
   "doubao-seedance-2.0": Object.freeze({ apiModelId: "doubao-seedance-2-0-260128", label: "Seedance 2.0", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p", "1080p"] }),
+  "doubao-seedance-2.0-fast": Object.freeze({ apiModelId: "doubao-seedance-2-0-fast-260128", label: "Seedance 2.0 Fast", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
   "doubao-seedance-2.0-mini": Object.freeze({ apiModelId: "doubao-seedance-2-0-mini-260615", label: "Seedance 2.0 Mini", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
   "doubao-seedance-2.5": Object.freeze({ apiModelId: "doubao-seedance-2-5-260628", label: "Seedance 2.5", minDuration: 4, maxDuration: 30, maxImages: 30, maxVideos: 10, maxAudios: 10, resolutions: ["480p", "720p", "1080p"] }),
   "doubao-seedance-2.5-flash": Object.freeze({ apiModelId: "doubao-seedance-2-5-flash-261115", label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, maxImages: 10, maxVideos: 5, maxAudios: 5, resolutions: ["480p", "720p"] }),
