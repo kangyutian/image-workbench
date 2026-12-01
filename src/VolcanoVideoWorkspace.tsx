@@ -112,7 +112,7 @@ export function VolcanoVideoWorkspace() {
     setReferences(current => [...current, nextReference]);
     if (selection) {
       const index = references.filter(item => item.type === asset.kind).length + (asset.kind === "image" ? referenceImages.length : 0) + 1;
-      const label = `${asset.kind === "image" ? "图片" : "视频"}${index}`;
+      const label = `@${asset.kind === "image" ? "图片" : "视频"}${index}`;
       setPrompt(current => current.slice(0, selection.start) + label + current.slice(selection.end));
       setMention(null);
       requestAnimationFrame(() => { const el = promptRef.current; if (el) { const cursor = selection.start + label.length; el.focus(); el.setSelectionRange(cursor, cursor); } });
@@ -405,9 +405,9 @@ export function VolcanoVideoWorkspace() {
           const referenceNumber = references.slice(0, index + 1).filter(item => item.type === reference.type).length + (reference.type === "image" ? referenceImages.length : 0);
           return <div className="volcano-video-image-preview" key={`${reference.assetId || reference.url}-${index}`}>
             {asset?.kind === "image" ? <img src={asset.url} alt={reference.fileName || "参考图片"} /> : asset?.kind === "video" ? <video src={asset.url} preload="metadata" controls /> : <span className="asset-reference-icon">{reference.type === "image" ? <ImagePlus size={18} /> : <Video size={18} />}</span>}
-            <div><strong>{reference.type === "image" ? `图片${referenceNumber}` : `视频${referenceNumber}`}：{reference.fileName || reference.url || "参考素材"}</strong><span>{reference.type === "video" && asset?.durationSeconds ? `${asset.durationSeconds.toFixed(1)} 秒` : "已加入参考"}</span></div>
+            <div><strong>@{reference.type === "image" ? `图片${referenceNumber}` : `视频${referenceNumber}`}：{reference.fileName || reference.url || "参考素材"}</strong><span>{reference.type === "video" && asset?.durationSeconds ? `${asset.durationSeconds.toFixed(1)} 秒` : "已加入参考"}</span></div>
             <button className="ghost" type="button" disabled={submitting || readingImage} onClick={() => {
-              const label = `${reference.type === "image" ? "图片" : reference.type === "video" ? "视频" : "音频"}${referenceNumber}`;
+              const label = `@${reference.type === "image" ? "图片" : reference.type === "video" ? "视频" : "音频"}${referenceNumber}`;
               if (prompt.includes(label)) { setError(`请先删除提示词中的“${label}”，再移除素材，避免编号错位。`); return; }
               setReferences(current => current.filter((_, at) => at !== index));
             }} aria-label="移除参考素材"><X size={16} />移除</button>
