@@ -31,6 +31,7 @@ export interface UploadedImage {
 export type TaskPreset = "print-extraction" | "product-cutout";
 
 export interface GenerateRequest {
+  preset?: "print-extraction";
   provider: ProviderId;
   nanoModel: NanoModelId;
   prompt: string;

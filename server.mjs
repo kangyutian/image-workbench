@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
-import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { open as openFile, unlink as unlinkFile } from "node:fs/promises";
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { extname, join, normalize, resolve } from "node:path";
 import ffmpegPath from "ffmpeg-static";
@@ -54,9 +55,15 @@ import { mediaAbsolutePath, receiveVideoUpload, removeVideoRemixDirectory, resol
 import { VIDEO_REMIX_ASPECT_RATIOS, VIDEO_REMIX_IMAGE_MODELS, VIDEO_REMIX_LIMITS, VIDEO_REMIX_VIDEO_MODELS, invalidateShotAfterPromptEdit, normalizeVideoRemixSettings, publicVideoRemixProject, recomputeVideoRemixStatus, validateVideoRemixDraft } from "./shared/videoRemixModels.mjs";
 import { allStoryboardShotsApproved, imageRequestForShot, remixTaskMetadata, syncRemixTaskResult, videoRequestForShot } from "./server/videoRemixOrchestrator.mjs";
 import { canUseVolcanoVideo, isVolcanoVideoTask, isVolcanoVideoTaskInput, withVolcanoVideoAccess } from "./server/volcanoVideoAccess.mjs";
+import { canUseModule, moduleForTask, modulesForUser, validateModuleSelection } from "./server/modulePermissions.mjs";
 import { createVolcanoVideoClient, normalizeVolcanoVideoInput, validateVolcanoVideoInput, volcanoVideoStatus, volcanoVideoPayloadFor, VOLCANO_VIDEO_MODELS } from "./server/volcanoVideo.mjs";
 import { runVolcanoVideoTask } from "./server/volcanoVideoWorker.mjs";
 import { createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
+import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } from "./server/assetLibrary.mjs";
+import { createSignedAssetUrl, verifySignedAssetToken } from "./server/assetAccess.mjs";
+import { VideoTemplateStore } from "./server/videoTemplates.mjs";
+import { VideoCanvasStore, validateCanvasClips, validateCanvasGraph } from "./server/videoCanvas.mjs";
+import { pruneVideoCanvasExports, renderVideoCanvas } from "./server/videoCanvasExport.mjs";
 
 const port = Number(process.env.PORT || 5173);
 const host = String(process.env.HOST || "0.0.0.0");
@@ -77,6 +84,8 @@ const stagedImagesRoot = resolve("data", "staged-images");
 const mcpUploadsRoot = resolve("data", "mcp-uploads");
 const videoRemixMediaRoot = resolve("data", "video-remix-media");
 const volcanoVideoResultsRoot = resolve("data", "volcano-video-results");
+const assetFilesRoot = resolve("data", "assets");
+const videoCanvasExportsRoot = resolve("data", "video-canvas-exports");
 const storeVolcanoVideoResult = createVolcanoVideoResultStore({ root: volcanoVideoResultsRoot });
 const maxReferenceImages = 10;
 const stagedUploadCleanupIntervalMs = 60 * 60 * 1000;
@@ -86,6 +95,10 @@ const predictionRequests = new Map();
 loadLocalEnv();
 const mcpConfig = mcpConfigFromEnv();
 const taskStore = new TaskStore({ file: tasksFile });
+const assetLibrary = new AssetLibrary({ file: resolve("data", "assets.json") });
+const videoTemplates = new VideoTemplateStore({ file: resolve("data", "video-templates.json") });
+const videoCanvases = new VideoCanvasStore({ file: resolve("data", "video-canvases.json") });
+const videoCanvasExportJobs = new Map();
 const productSuiteStore = new ProductSuiteStore({ file: productSuitesFile });
 const productSuitePromptSetStore = new ProductSuitePromptSetStore({ file: productSuitePromptSetsFile });
 const videoRemixStore = new VideoRemixStore({ file: videoRemixesFile });
@@ -226,7 +239,7 @@ function currentUser(req) {
     const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (!session?.username || !session?.role || Number(session.exp) < Date.now() / 1000) return null;
     const user = resolveSessionUser(session, usersStore().users);
-    return user ? { username: user.username, accountId: user.accountId, role: user.role, volcanoVideoEnabled: canUseVolcanoVideo(user) } : null;
+    return user ? { username: user.username, accountId: user.accountId, role: user.role, modules: modulesForUser(user), volcanoVideoEnabled: canUseVolcanoVideo(user) } : null;
   } catch {
     return null;
   }
@@ -243,7 +256,7 @@ function clearSessionCookie(req) {
 }
 
 function publicUser(user) {
-  return { username: user.username, role: user.role, volcanoVideoEnabled: canUseVolcanoVideo(user), createdAt: user.createdAt, lastLoginAt: user.lastLoginAt || null };
+  return { username: user.username, role: user.role, modules: modulesForUser(user), volcanoVideoEnabled: canUseVolcanoVideo(user), createdAt: user.createdAt, lastLoginAt: user.lastLoginAt || null };
 }
 
 function migrateStoredAccountIds() {
@@ -876,7 +889,7 @@ async function queueVideoRemixStoryboardShot(project, shot, owner) {
     dataUrl: videoRemixMediaDataUrl(project, media),
   }));
   const request = imageRequestForShot(project, shot, references);
-  const task = await createWorkbenchTask({ ...request, ...remixTaskMetadata(project.id, shot.id, "storyboard") }, owner);
+  const task = await createWorkbenchTask({ ...request, ...remixTaskMetadata(project.id, shot.id, "storyboard") }, owner, { authorizedModule: "remix" });
   videoRemixStore.patchShot(project.id, shot.id, { imageStatus: "queued", imageTaskId: task.id, imageResultUrl: "", imageError: "", imageApprovedAt: null, videoStatus: "idle", videoTaskId: "", videoResultUrl: "", videoError: "" });
   taskScheduler.enqueue(task);
   return task;
@@ -884,7 +897,7 @@ async function queueVideoRemixStoryboardShot(project, shot, owner) {
 
 async function queueVideoRemixVideoShot(project, shot, owner) {
   const request = videoRequestForShot(project, shot);
-  const task = await createWorkbenchTask({ ...request, ...remixTaskMetadata(project.id, shot.id, "video") }, owner);
+  const task = await createWorkbenchTask({ ...request, ...remixTaskMetadata(project.id, shot.id, "video") }, owner, { authorizedModule: "remix" });
   videoRemixStore.patchShot(project.id, shot.id, { videoStatus: "queued", videoTaskId: task.id, videoResultUrl: "", videoError: "" });
   taskScheduler.enqueue(task);
   return task;
@@ -932,6 +945,7 @@ function productSuitePromptValues(normalized) {
 }
 
 function createProductSuiteTask(input, owner, { uploadStore = stagedUploadStore } = {}) {
+  if (!canUseModule(owner, "suite")) throw Object.assign(new Error("你没有商品套图的使用权限。"), { statusCode: 403 });
   const ownerInfo = ownerIdentity(owner);
   const modelReferenceImage = input?.modelReferenceImage || null;
   const normalized = normalizeProductSuiteInput({ ...input, ...(modelReferenceImage ? { hasModelReference: true } : {}) });
@@ -1334,13 +1348,13 @@ function mcpResolveMediaRef(ref, { mediaKind, owner }) {
 
 function mcpTaskOrNotFound(id, owner) {
   const task = taskStore.get(id);
-  if (!task || !ownsTask(task, owner)) throw Object.assign(new Error("任务不存在。"), { statusCode: 404 });
+  if (!task || !ownsTask(task, owner) || !canUseModule(owner, moduleForTask(task))) throw Object.assign(new Error("任务不存在。"), { statusCode: 404 });
   return task;
 }
 
 function mcpSuiteOrNotFound(id, owner) {
   const suite = productSuiteStore.get(id);
-  if (!suite || !suiteOwnerMatches(suite, owner)) throw Object.assign(new Error("商品套图任务不存在。"), { statusCode: 404 });
+  if (!suite || !suiteOwnerMatches(suite, owner) || !canUseModule(owner, "suite")) throw Object.assign(new Error("商品套图任务不存在。"), { statusCode: 404 });
   return suite;
 }
 
@@ -1371,7 +1385,7 @@ function createMcpOperationsFor(owner) {
     publicSuite: publicSuiteResult,
     listTasks: ({ owner: taskOwner, kind, status, limit = 100 }) => ({
       tasks: taskStore.list()
-        .filter((task) => !task.suiteId && task.kind !== "suite" && ownsTask(task, taskOwner))
+        .filter((task) => !task.suiteId && task.kind !== "suite" && ownsTask(task, taskOwner) && canUseModule(taskOwner, moduleForTask(task)))
         .filter((task) => !kind || task.kind === kind)
         .filter((task) => !status || task.status === status)
         .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
@@ -1379,7 +1393,7 @@ function createMcpOperationsFor(owner) {
         .map(publicTask),
     }),
     getTask: ({ taskId, owner: taskOwner }) => publicTask(mcpTaskOrNotFound(taskId, taskOwner)),
-    listProductSuites: ({ owner: suiteOwner }) => ({ suites: productSuiteStore.forOwner(suiteOwner).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicSuiteResult) }),
+    listProductSuites: ({ owner: suiteOwner }) => ({ suites: canUseModule(suiteOwner, "suite") ? productSuiteStore.forOwner(suiteOwner).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicSuiteResult) : [] }),
     getProductSuite: ({ suiteId, owner: suiteOwner }) => publicSuiteResult(mcpSuiteOrNotFound(suiteId, suiteOwner)),
     getTaskDownload: ({ taskId, owner: taskOwner }) => {
       const task = mcpTaskOrNotFound(taskId, taskOwner);
@@ -1583,6 +1597,15 @@ async function executeVolcanoVideoTask(task) {
         const staged = fileForStagedMedia(image, { root: stagedImagesRoot });
         return imageBufferDataUrl(staged.buffer, staged.mimeType);
       },
+      resolveReferenceUrl: (reference, videoTask) => {
+        if (reference?.url) return reference.url;
+        const asset = assetLibrary.get(reference?.assetId, { accountId: videoTask.accountId, role: "admin" });
+        const actor = { accountId: videoTask.accountId, username: videoTask.owner, role: "user" };
+        if (!canViewAsset(asset, actor)) throw new Error("参考素材不存在、已删除或当前用户无权访问。");
+        if ((reference.type === "image" && asset.kind !== "image") || (reference.type === "video" && asset.kind !== "video")) throw new Error("参考素材类型与文件不一致。");
+        if (reference.type === "video" && !["video/mp4", "video/quicktime"].includes(asset.mimeType)) throw new Error("视频参考仅支持 MP4 或 MOV 文件。");
+        return createSignedAssetUrl(asset.id, { baseUrl: process.env.WORKBENCH_PUBLIC_BASE_URL, secret: sessionSecret() });
+      },
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "火山官方视频任务执行失败。";
@@ -1616,6 +1639,12 @@ async function handleStageImage(req, res, owner) {
   const uploadId = taskId();
   try {
     const body = await readJsonBody(req);
+    const module = body?.module;
+    const moduleLabels = { image: "图片创作", print: "印花提取", "official-video": "火山视频" };
+    if (!Object.hasOwn(moduleLabels, module) || !canUseModule(owner, module)) {
+      sendJson(res, 403, { message: `你没有${moduleLabels[module] || "当前模块"}的上传权限。` });
+      return;
+    }
     const staged = stageImagesLocally([body?.media], {
       taskId: uploadId,
       root: stagedImagesRoot,
@@ -1913,8 +1942,12 @@ function claimVideoReferences(input, owner, taskIdentifier, uploadStore) {
   };
 }
 
-async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadStore } = {}) {
+async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadStore, authorizedModule = null } = {}) {
+  if (!authorizedModule && (input?.remixProjectId || input?.remixShotId || input?.remixStage || input?.credentialScope)) throw Object.assign(new Error("任务包含不允许的内部参数。"), { statusCode: 400 });
+  const module = authorizedModule || (input?.kind === "video" ? "video" : input?.mode === "product-cutout" ? "cutout" : input?.preset === "print-extraction" ? "print" : "image");
+  if (!canUseModule(owner, module)) throw Object.assign(new Error("你没有此模块的使用权限。"), { statusCode: 403 });
   const ownerInfo = ownerIdentity(owner);
+  const remixMetadata = authorizedModule === "remix" ? { remixProjectId: input.remixProjectId, remixShotId: input.remixShotId, remixStage: input.remixStage } : {};
   if (input?.kind === "video") {
     if (isVolcanoVideoTaskInput(input)) throw Object.assign(new Error("火山官方视频请使用专用接口创建任务。"), { statusCode: 400 });
     const normalized = { ...input, kind: "video" };
@@ -1922,7 +1955,7 @@ async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadSto
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
     const id = taskId();
     const claimed = claimVideoReferences(normalized, ownerInfo, id, uploadStore);
-    return createTaskAndUsage({ id, owner: ownerInfo, kind: "video", expectedPredictionCount: 1, status: "queued", input: claimed, results: [], error: "", predictionId: null, predictionIds: [] });
+    return createTaskAndUsage({ id, owner: ownerInfo, kind: "video", ...remixMetadata, expectedPredictionCount: 1, status: "queued", input: claimed, results: [], error: "", predictionId: null, predictionIds: [] });
   }
   if (input?.mode === "product-cutout") {
     const normalized = normalizeCutoutInput(input);
@@ -1970,7 +2003,7 @@ async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadSto
   const stagedImages = referencedUploads.length > 0
     ? claimStagedUploadReferences(images, { owner: ownerInfo.username, accountId: ownerInfo.accountId, taskId: id, store: uploadStore })
     : stageImagesLocally(images, { taskId: id, root: stagedImagesRoot, maxBytes: maxImportedImageBytes });
-  return createTaskAndUsage({ id, owner: ownerInfo, kind: "image", expectedPredictionCount: isGrokImageRequest(input) || isKlingImageRequest(input) || isEditMultiRequest(input) ? 1 : Math.max(1, Math.min(8, Number(input.count) || 1)), status: "queued", input: { ...input, kind: "image", images: stagedImages }, results: [], error: "", predictionId: null, predictionIds: [] });
+  return createTaskAndUsage({ id, owner: ownerInfo, kind: "image", ...remixMetadata, expectedPredictionCount: isGrokImageRequest(input) || isKlingImageRequest(input) || isEditMultiRequest(input) ? 1 : Math.max(1, Math.min(8, Number(input.count) || 1)), status: "queued", input: { ...input, kind: "image", images: stagedImages }, results: [], error: "", predictionId: null, predictionIds: [] });
 }
 
 async function handleTasksCreate(req, res, owner, videoOnly = false) {
@@ -2009,7 +2042,7 @@ function handleVolcanoVideoCapabilities(req, res) {
   sendJson(res, 200, {
     capabilities: {
       configured: Boolean(String(process.env.CME_SEEDANCE_API_KEY || "").trim()),
-      models: Object.entries(VOLCANO_VIDEO_MODELS).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration })),
+      models: Object.entries(VOLCANO_VIDEO_MODELS).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration, maxImages: model.maxImages, maxVideos: model.maxVideos, maxAudios: model.maxAudios, resolutions: model.resolutions })),
       ratios: ["adaptive", "16:9", "4:3", "1:1", "3:4", "9:16", "21:9"],
       resolutions: ["480p", "720p", "1080p"],
     },
@@ -2032,7 +2065,7 @@ function enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint,
   const active = taskStore.list().filter((task) => isVolcanoVideoTask(task)
     && task.accountId === owner.accountId
     && ["queued", "running", "cancel_requested"].includes(task.status));
-  if (active.length >= 1) throw Object.assign(new Error("当前账号已有一个火山官方视频任务正在处理，请完成后再提交。"), { statusCode: 429 });
+  if (active.length >= 10) throw Object.assign(new Error("当前账号最多同时保留 10 个排队或运行中的火山视频任务。"), { statusCode: 429 });
 
   const id = taskId();
   const ownerInfo = ownerIdentity(owner);
@@ -2075,6 +2108,16 @@ async function handleVolcanoVideoTaskCreate(req, res) {
     if (normalized.referenceImages?.some(image => image.stagedPath)) throw Object.assign(new Error("请重新上传参考图片。"), { statusCode: 400 });
     const errors = validateVolcanoVideoInput(body);
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
+    for (const reference of normalized.references || []) {
+      if (!reference.assetId) continue;
+      const asset = assetLibrary.get(reference.assetId, owner);
+      if (!asset || (reference.type === "image" && asset.kind !== "image") || (reference.type === "video" && asset.kind !== "video")) {
+        throw Object.assign(new Error("参考素材不存在或无权访问，请重新选择。"), { statusCode: 400 });
+      }
+      if (reference.type === "video" && !["video/mp4", "video/quicktime"].includes(asset.mimeType)) {
+        throw Object.assign(new Error("视频参考仅支持 MP4 或 MOV 文件。"), { statusCode: 400 });
+      }
+    }
     const idempotencyKey = String(body?.idempotencyKey || "").trim();
     if (!/^[A-Za-z0-9_-]{16,80}$/.test(idempotencyKey)) throw Object.assign(new Error("提交编号无效，请刷新后重试。"), { statusCode: 400 });
     const fingerprint = volcanoVideoFingerprint(normalized);
@@ -2200,7 +2243,7 @@ async function handleVolcanoVideoTaskRetry(req, res, owner) {
 }
 
 function handleTasksList(res, owner) {
-  sendJson(res, 200, { tasks: taskStore.list().filter((task) => !task.suiteId && task.kind !== "suite" && !isVolcanoVideoTask(task) && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicTask) });
+  sendJson(res, 200, { tasks: taskStore.list().filter((task) => !task.suiteId && task.kind !== "suite" && !isVolcanoVideoTask(task) && canUseModule(owner, moduleForTask(task)) && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicTask) });
 }
 
 function ownsTask(task, owner) {
@@ -2213,6 +2256,7 @@ function handleTaskRetry(req, res, owner) {
   if (isVolcanoVideoTask(task)) return sendJson(res, 404, { message: "任务不存在。" });
   if (task && !ownsTask(task, owner)) return sendJson(res, 404, { message: "Task not found." });
   if (!task || task.owner !== owner.username) return sendJson(res, 404, { message: "任务不存在。" });
+  if (!canUseModule(owner, moduleForTask(task))) return sendJson(res, 403, { message: "你没有此模块的使用权限。" });
   const retry = createTaskAndUsage({ id: taskId(), owner, kind: task.kind, expectedPredictionCount: task.expectedPredictionCount || (task.kind === "video" ? 1 : Math.max(1, Math.min(8, Number(task.input?.count) || 1))), status: "queued", input: task.input, results: [], error: "", predictionId: null, predictionIds: [], retryOf: task.id });
   taskScheduler.enqueue(retry);
   sendJson(res, 201, { task: publicTask(retry) });
@@ -2224,6 +2268,7 @@ function handleTaskCancel(req, res, owner) {
   if (isVolcanoVideoTask(task)) return sendJson(res, 404, { message: "任务不存在。" });
   if (task && !ownsTask(task, owner)) return sendJson(res, 404, { message: "Task not found." });
   if (!task || task.owner !== owner.username) return sendJson(res, 404, { message: "任务不存在。" });
+  if (!canUseModule(owner, moduleForTask(task))) return sendJson(res, 403, { message: "你没有此模块的使用权限。" });
   const status = task.status === "queued" ? "cancelled" : "cancel_requested";
   sendJson(res, 200, { task: publicTask(patchTaskAndUsage(id, { status, cancelledAt: new Date().toISOString() }, true)) });
 }
@@ -2245,6 +2290,219 @@ function requireAdmin(req, res) {
     return null;
   }
   return user;
+}
+
+function publicAsset(asset, actor) {
+  const mediaUrl = asset.videoReference || !canUseModule(actor, "assets")
+    ? `/workbench/volcano-video/references/${asset.id}/media`
+    : `/workbench/assets/${asset.id}/media`;
+  return { id: asset.id, name: asset.name, kind: asset.kind, mimeType: asset.mimeType, size: asset.size, ...(asset.width ? { width: asset.width } : {}), ...(asset.height ? { height: asset.height } : {}), ...(asset.durationSeconds ? { durationSeconds: asset.durationSeconds } : {}), shared: asset.shared, owner: asset.owner, createdAt: asset.createdAt, updatedAt: asset.updatedAt, canEdit: actor.role === "admin" || actor.accountId === asset.accountId, url: mediaUrl };
+}
+
+function publicVideoTemplate(template, actor) {
+  const assets = template.assetIds.map((id) => {
+    const stored = assetLibrary.assets.find((item) => item.id === id);
+    return stored?.videoReference || canUseModule(actor, "assets") ? assetLibrary.get(id, actor) : null;
+  });
+  return { id: template.id, name: template.name, owner: template.owner, shared: template.shared, settings: template.settings, references: template.references || [], referenceMode: template.referenceMode || "reference", createdAt: template.createdAt, updatedAt: template.updatedAt, canEdit: actor.role === "admin" || actor.accountId === template.accountId, assets: assets.filter(Boolean).map((asset) => publicAsset(asset, actor)), missingAssetCount: assets.filter((asset) => !asset).length };
+}
+
+function validateCanvasReferences(graph, actor) {
+  const clean = validateCanvasGraph(graph);
+  for (const node of clean.nodes) {
+    if (node.type === "asset") {
+      const asset = assetLibrary.get(node.refId, actor);
+      if (!asset || (!canUseModule(actor, "assets") && !asset.videoReference)) throw new Error("画布引用的素材不存在或无权访问。");
+    } else {
+      const task = taskStore.get(node.refId);
+      if (!isVolcanoVideoTask(task) || !ownsTask(task, actor) || (node.type === "result" && task.status !== "done")) throw new Error("画布引用的视频任务或结果不存在。");
+    }
+  }
+  return clean;
+}
+
+function validateCanvasClipReferences(clips, actor) {
+  const clean = validateCanvasClips(clips);
+  for (const clip of clean) {
+    const task = taskStore.get(clip.taskId);
+    if (!isVolcanoVideoTask(task) || !ownsTask(task, actor) || task.status !== "done") throw new Error("时间线只能使用本人已完成的视频任务。");
+  }
+  return clean;
+}
+
+function publicCanvasExport(job) {
+  return { id: job.id, canvasId: job.canvasId, status: job.status, createdAt: job.createdAt, updatedAt: job.updatedAt, ...(job.url ? { url: job.url } : {}), ...(job.error ? { error: job.error } : {}) };
+}
+
+function handleCanvasExportMedia(req, res, path) {
+  try {
+    const size = statSync(path).size;
+    const match = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+    const start = match ? Number(match[1]) : 0;
+    const end = match && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+    if ((req.headers.range && !match) || start >= size || end < start) { res.writeHead(416, { "content-range": `bytes */${size}` }); res.end(); return; }
+    res.writeHead(match ? 206 : 200, { "content-type": "video/mp4", "content-length": end - start + 1, "accept-ranges": "bytes", "cache-control": "private, no-store", "x-content-type-options": "nosniff", ...(match ? { "content-range": `bytes ${start}-${end}/${size}` } : {}) });
+    createReadStream(path, { start, end }).pipe(res);
+  } catch { sendJson(res, 404, { message: "导出视频不存在或已过期。" }); }
+}
+
+function handleCanvasExportCreate(res, canvasId, actor) {
+  const canvas = videoCanvases.get(canvasId, actor);
+  if (!canvas) return sendJson(res, 404, { message: "画布不存在或无权访问。" });
+  const active = [...videoCanvasExportJobs.values()].some((job) => job.canvasId === canvasId && job.accountId === actor.accountId && ["queued", "running"].includes(job.status));
+  if (active) return sendJson(res, 409, { message: "该画布正在导出，请等待当前合成完成。" });
+  const runningExports = [...videoCanvasExportJobs.values()].filter((job) => ["queued", "running"].includes(job.status)).length;
+  if (runningExports >= 2) return sendJson(res, 429, { message: "当前已有两个视频正在合成，请稍后再试。" });
+  let clips;
+  try { clips = validateCanvasClipReferences(canvas.clips || [], actor); }
+  catch (error) { return sendJson(res, 400, { message: error instanceof Error ? error.message : "时间线片段无效。" }); }
+  if (!clips.length) return sendJson(res, 400, { message: "请先将已完成的视频片段加入时间线。" });
+  const job = { id: randomBytes(16).toString("hex"), canvasId, accountId: actor.accountId, status: "queued", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), url: "", error: "" };
+  videoCanvasExportJobs.set(job.id, job);
+  sendJson(res, 202, { export: publicCanvasExport(job) });
+  void (async () => {
+    const stem = `${canvasId}-${job.id}`;
+    const finalPath = join(videoCanvasExportsRoot, `${stem}.mp4`);
+    const temporaryPath = join(videoCanvasExportsRoot, `${stem}.tmp.mp4`);
+    job.status = "running"; job.updatedAt = new Date().toISOString();
+    try {
+      mkdirSync(videoCanvasExportsRoot, { recursive: true, mode: 0o700 });
+      pruneVideoCanvasExports(videoCanvasExportsRoot);
+      await renderVideoCanvas({
+        clips: clips.map((clip) => ({ ...clip, path: join(volcanoVideoResultsRoot, `${clip.taskId}.mp4`) })),
+        outputPath: temporaryPath,
+        root: volcanoVideoResultsRoot,
+        ffmpegPath,
+        ffprobePath: ffprobePackage?.path,
+        aspectRatio: canvas.aspectRatio || "9:16",
+      });
+      renameSync(temporaryPath, finalPath);
+      job.status = "done";
+      job.url = `/workbench/volcano-video/canvases/${canvasId}/exports/${job.id}/media`;
+      job.updatedAt = new Date().toISOString();
+    } catch (error) {
+      try { if (existsSync(temporaryPath)) unlinkSync(temporaryPath); } catch { /* Keep the export error. */ }
+      job.status = "error";
+      job.error = error instanceof Error ? error.message : "视频合成失败，请稍后重试。";
+      job.updatedAt = new Date().toISOString();
+    }
+  })();
+}
+
+async function handleVideoTemplateCreate(req, res, actor) {
+  const saved = [];
+  try {
+    const body = await readJsonBody(req);
+    const task = taskStore.get(String(body?.taskId || ""));
+    if (!isVolcanoVideoTask(task) || !ownsTask(task, actor) || task.status !== "done") throw new Error("只能将自己的已完成视频保存为样片。");
+    const images = [...(task.input?.firstFrameImage ? [task.input.firstFrameImage] : []), ...(task.input?.referenceImages || [])];
+    const references = [];
+    const copiedBySourceId = new Map();
+    mkdirSync(assetFilesRoot, { recursive: true, mode: 0o700 });
+    const saveStagedImage = (image, role) => {
+      let media;
+      try { media = fileForStagedMedia(image, { root: stagedImagesRoot }); }
+      catch { throw new Error("原参考图片已过期，无法保存为样片。"); }
+      const record = assetLibrary.create({ name: media.fileName, mimeType: media.mimeType, size: media.buffer.length, shared: body?.shared === true, videoReference: true }, actor);
+      saved.push(record);
+      writeFileSync(join(assetFilesRoot, record.id), media.buffer, { mode: 0o600, flag: "wx" });
+      references.push({ type: "image", ...(role ? { role } : {}), assetId: record.id, fileName: media.fileName });
+    };
+    if (task.input?.firstFrameImage) saveStagedImage(task.input.firstFrameImage, "first_frame");
+    for (const image of task.input?.referenceImages || []) saveStagedImage(image, "reference_image");
+    for (const reference of task.input?.references || []) {
+      if (!reference.assetId) { references.push(reference); continue; }
+      let copied = copiedBySourceId.get(reference.assetId);
+      if (!copied) {
+        const source = assetLibrary.get(reference.assetId, actor);
+        if (!source || (reference.type === "image" && source.kind !== "image") || (reference.type === "video" && source.kind !== "video")) throw new Error("原参考素材已删除或无权访问，无法保存样片。");
+        copied = assetLibrary.create({ name: source.name, mimeType: source.mimeType, size: source.size, width: source.width, height: source.height, durationSeconds: source.durationSeconds, shared: body?.shared === true, videoReference: true }, actor);
+        saved.push(copied);
+        copyFileSync(join(assetFilesRoot, source.id), join(assetFilesRoot, copied.id));
+        copiedBySourceId.set(reference.assetId, copied);
+      }
+      references.push({ ...reference, assetId: copied.id });
+    }
+    const assetIds = [...new Set(saved.map((asset) => asset.id))];
+    const template = videoTemplates.create({ name: body?.name, task, assetIds, references, shared: body?.shared === true }, actor);
+    sendJson(res, 201, { template: publicVideoTemplate(template, actor) });
+  } catch (error) {
+    for (const asset of saved) { try { assetLibrary.remove(asset.id, actor); } catch { /* Keep original failure. */ } try { unlinkSync(join(assetFilesRoot, asset.id)); } catch { /* Already absent. */ } }
+    sendJson(res, 400, { message: error instanceof Error ? error.message : "保存样片失败。" });
+  }
+}
+
+async function handleVideoTemplateUpdate(req, res, id, actor) {
+  try {
+    const body = await readJsonBody(req);
+    const current = videoTemplates.get(id, actor);
+    if (!current) throw new Error("样片不存在或无权修改。");
+    const updated = videoTemplates.update(id, body, actor);
+    if (body?.shared !== undefined && body.shared !== current.shared) {
+      for (const assetId of updated.assetIds) {
+        const asset = assetLibrary.assets.find((item) => item.id === assetId);
+        if (asset?.videoReference && (actor.role === "admin" || asset.accountId === actor.accountId)) assetLibrary.update(assetId, actor, { shared: updated.shared });
+      }
+    }
+    sendJson(res, 200, { template: publicVideoTemplate(updated, actor) });
+  } catch (error) {
+    sendJson(res, 400, { message: error instanceof Error ? error.message : "更新样片失败。" });
+  }
+}
+
+async function handleAssetUpload(req, res, actor, { videoReference = false } = {}) {
+  let file;
+  let tempPath;
+  let created;
+  try {
+    const url = new URL(req.url, "http://localhost");
+    const metadata = validateAssetMetadata({ name: url.searchParams.get("name"), mimeType: req.headers["content-type"], size: req.headers["content-length"] });
+    if (videoReference && !["image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/quicktime"].includes(metadata.mimeType)) throw new Error("视频参考仅支持 JPG、PNG、WebP、GIF、MP4 或 MOV。");
+    mkdirSync(assetFilesRoot, { recursive: true, mode: 0o700 });
+    tempPath = join(assetFilesRoot, `upload-${randomBytes(16).toString("hex")}.tmp`);
+    file = await openFile(tempPath, "wx", 0o600);
+    let received = 0;
+    for await (const chunk of req) {
+      received += chunk.length;
+      if (received > metadata.size) throw new Error("素材文件大小与声明不符。");
+      await file.writeFile(chunk);
+    }
+    if (received !== metadata.size) throw new Error("素材上传不完整，请重试。");
+    await file.close(); file = null;
+    const mediaMetadata = await inspectAssetFile(tempPath, metadata.mimeType, { ffprobePath: ffprobePackage.path });
+    created = assetLibrary.create({ ...metadata, ...mediaMetadata, ...(videoReference ? { videoReference: true } : {}) }, actor);
+    renameSync(tempPath, join(assetFilesRoot, created.id)); tempPath = null;
+    sendJson(res, 201, { asset: publicAsset(created, actor) });
+  } catch (error) {
+    if (file) await file.close().catch(() => undefined);
+    if (tempPath) await unlinkFile(tempPath).catch(() => undefined);
+    if (created) { try { assetLibrary.remove(created.id, actor); } catch { /* Preserve the original error. */ } }
+    sendJson(res, Number(error?.statusCode || 400), { message: error instanceof Error ? error.message : "素材上传失败。" });
+  }
+}
+
+function handleAssetMedia(req, res, actor, asset) {
+  try {
+    const path = join(assetFilesRoot, asset.id);
+    const size = statSync(path).size;
+    const match = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+    const start = match ? Number(match[1]) : 0;
+    const end = match && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+    if ((req.headers.range && !match) || start >= size || end < start) { res.writeHead(416, { "content-range": `bytes */${size}` }); res.end(); return; }
+    res.writeHead(match ? 206 : 200, { "content-type": asset.mimeType, "content-length": end - start + 1, "accept-ranges": "bytes", "cache-control": "private, no-store", "x-content-type-options": "nosniff", ...(match ? { "content-range": `bytes ${start}-${end}/${size}` } : {}) });
+    createReadStream(path, { start, end }).pipe(res);
+  } catch { sendJson(res, 404, { message: "素材文件不存在。" }); }
+}
+
+function handleProviderAssetMedia(req, res) {
+  const url = new URL(req.url, "http://localhost");
+  const id = url.pathname.match(/^\/(?:workbench\/)?_provider\/assets\/([a-f0-9]{32})$/)?.[1] || "";
+  if (!id || !verifySignedAssetToken(id, url.searchParams.get("token"), { secret: sessionSecret() })) {
+    sendJson(res, 404, { message: "素材链接无效或已过期。" }); return;
+  }
+  const asset = assetLibrary.assets.find((item) => item.id === id);
+  if (!asset) { sendJson(res, 404, { message: "素材不存在或已删除。" }); return; }
+  handleAssetMedia(req, res, null, asset);
 }
 
 async function handleLogin(req, res) {
@@ -2363,6 +2621,25 @@ async function handleVolcanoVideoAccessUpdate(req, res) {
     sendJson(res, 200, { user: publicUser(updated) });
   } catch {
     sendJson(res, 400, { message: "无法更新火山官方视频权限。" });
+  }
+}
+
+async function handleModuleAccessUpdate(req, res) {
+  if (!requireAdmin(req, res)) return;
+  const username = decodeURIComponent(req.url.match(/^\/admin\/users\/([^/?]+)\/modules$/)?.[1] || "");
+  try {
+    const body = await readJsonBody(req);
+    if (!validateModuleSelection(body?.modules)) return sendJson(res, 400, { message: "模块权限列表无效。" });
+    const store = usersStore();
+    const target = store.users.find((user) => user.username === username);
+    if (!target) return sendJson(res, 404, { message: "用户不存在。" });
+    if (target.role === "admin") return sendJson(res, 409, { message: "管理员默认拥有所有模块权限。" });
+    const updated = { ...target, modules: body.modules, volcanoVideoEnabled: body.modules.includes("official-video") };
+    store.users = store.users.map((user) => user.username === username ? updated : user);
+    writeUsersStore(store);
+    sendJson(res, 200, { user: publicUser(updated) });
+  } catch {
+    sendJson(res, 400, { message: "无法更新模块权限。" });
   }
 }
 
@@ -2682,6 +2959,11 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
+  if (req.method === "GET" && (req.url?.startsWith("/_provider/assets/") || req.url?.startsWith("/workbench/_provider/assets/"))) {
+    handleProviderAssetMedia(req, res);
+    return;
+  }
+
   if (req.url === "/mcp" && ["GET", "POST", "DELETE"].includes(req.method)) {
     void handleMcpHttpRequest(req, res, {
       config: mcpConfig,
@@ -2745,25 +3027,88 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
+  if (req.url?.match(/^\/admin\/users\/[^/?]+\/modules$/) && req.method === "PATCH") {
+    void handleModuleAccessUpdate(req, res);
+    return;
+  }
+
+  const moduleForRoute = req.url?.startsWith("/workbench/product-suite") ? "suite" : req.url?.startsWith("/workbench/video-remixes") ? "remix" : null;
+  if (moduleForRoute) {
+    const user = requireUser(req, res);
+    if (!user) return;
+    if (!canUseModule(user, moduleForRoute)) { sendJson(res, 403, { message: "你没有此模块的使用权限。" }); return; }
+  }
+
   if (req.url?.startsWith("/admin/users/") && req.method === "DELETE") {
     handleDeleteUser(req, res);
     return;
   }
 
+  if (req.url?.match(/^\/workbench\/assets(?:\/[^/?]+(?:\/media)?)?(?:\?[^#]*)?$/)) {
+    const user = requireUser(req, res);
+    if (!user) return;
+    if (!canUseModule(user, "assets")) { sendJson(res, 403, { message: "你没有素材库的使用权限。" }); return; }
+    const pathname = new URL(req.url, "http://localhost").pathname;
+    if (pathname === "/workbench/assets" && req.method === "GET") {
+      sendJson(res, 200, { assets: assetLibrary.list(user).map((asset) => publicAsset(asset, user)) }); return;
+    }
+    if (pathname === "/workbench/assets" && req.method === "POST") { void handleAssetUpload(req, res, user); return; }
+    const match = pathname.match(/^\/workbench\/assets\/([a-f0-9]{32})(\/media)?$/);
+    if (!match) { sendJson(res, 404, { message: "素材不存在。" }); return; }
+    const asset = assetLibrary.get(match[1], user);
+    if (!asset) { sendJson(res, 404, { message: "素材不存在。" }); return; }
+    if (match[2] && req.method === "GET") { handleAssetMedia(req, res, user, asset); return; }
+    if (!match[2] && req.method === "PATCH") {
+      void readJsonBody(req).then((body) => sendJson(res, 200, { asset: publicAsset(assetLibrary.update(asset.id, user, body), user) })).catch((error) => sendJson(res, 400, { message: error instanceof Error ? error.message : "素材更新失败。" })); return;
+    }
+    if (!match[2] && req.method === "DELETE") {
+      try { assetLibrary.remove(asset.id, user); unlinkSync(join(assetFilesRoot, asset.id)); sendJson(res, 200, { ok: true }); }
+      catch (error) { sendJson(res, 400, { message: error instanceof Error ? error.message : "素材删除失败。" }); }
+      return;
+    }
+    sendJson(res, 405, { message: "不支持的操作。" }); return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/references(?:\?[^#]*)?$/)) {
+    const user = requireVolcanoVideoUser(req, res);
+    if (!user) return;
+    if (req.method === "GET") {
+      const assets = assetLibrary.list(user).filter((asset) => asset.videoReference || canUseModule(user, "assets"));
+      sendJson(res, 200, { assets: assets.map((asset) => publicAsset(asset, user)) }); return;
+    }
+    if (req.method === "POST") { void handleAssetUpload(req, res, user, { videoReference: true }); return; }
+    sendJson(res, 405, { message: "不支持的操作。" }); return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/references\/[a-f0-9]{32}\/media(?:\?[^#]*)?$/) && req.method === "GET") {
+    const user = requireVolcanoVideoUser(req, res);
+    if (!user) return;
+    const id = new URL(req.url, "http://localhost").pathname.match(/^\/workbench\/volcano-video\/references\/([a-f0-9]{32})\/media$/)?.[1];
+    const asset = id && assetLibrary.get(id, user);
+    if (!asset || (!asset.videoReference && !canUseModule(user, "assets"))) { sendJson(res, 404, { message: "参考素材不存在或无权访问。" }); return; }
+    handleAssetMedia(req, res, user, asset); return;
+  }
+
   if (req.url?.startsWith("/wavespeed/generate") && req.method === "POST") {
-    if (!requireUser(req, res)) return;
+    const user = requireUser(req, res);
+    if (!user) return;
+    if (!canUseModule(user, "image")) { sendJson(res, 403, { message: "你没有图片创作权限。" }); return; }
     void handleGenerate(req, res);
     return;
   }
 
   if (req.url?.startsWith("/wavespeed/import-image") && req.method === "POST") {
-    if (!requireUser(req, res)) return;
+    const user = requireUser(req, res);
+    if (!user) return;
+    if (!canUseModule(user, "print")) { sendJson(res, 403, { message: "你没有印花提取权限。" }); return; }
     void handleImportImage(req, res);
     return;
   }
 
   if (req.url === "/wavespeed/upload-media" && req.method === "POST") {
-    if (!requireUser(req, res)) return;
+    const user = requireUser(req, res);
+    if (!user) return;
+    if (!canUseModule(user, "video")) { sendJson(res, 403, { message: "你没有视频创作权限。" }); return; }
     void handleUploadMedia(req, res);
     return;
   }
@@ -2771,6 +3116,72 @@ const httpServer = createServer((req, res) => {
   if (req.url === "/workbench/volcano-video/capabilities" && req.method === "GET") {
     handleVolcanoVideoCapabilities(req, res);
     return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/canvases\/[a-f0-9]{32}\/exports(?:\/[a-f0-9]{32}(?:\/media)?)?(?:\?[^#]*)?$/)) {
+    const user = requireVolcanoVideoUser(req, res);
+    if (!user) return;
+    const pathname = new URL(req.url, "http://localhost").pathname;
+    const canvasId = pathname.match(/^\/workbench\/volcano-video\/canvases\/([a-f0-9]{32})\/exports/)?.[1];
+    const exportId = pathname.match(/\/exports\/([a-f0-9]{32})(?:\/media)?$/)?.[1];
+    if (req.method === "POST" && !exportId) { handleCanvasExportCreate(res, canvasId, user); return; }
+    const canvas = videoCanvases.get(canvasId, user);
+    const job = exportId && videoCanvasExportJobs.get(exportId);
+    if (!canvas || !job || job.canvasId !== canvasId || job.accountId !== user.accountId) { sendJson(res, 404, { message: "导出任务不存在。" }); return; }
+    if (pathname.endsWith("/media") && req.method === "GET") {
+      if (job.status !== "done") { sendJson(res, 409, { message: "视频还未导出完成。" }); return; }
+      handleCanvasExportMedia(req, res, join(videoCanvasExportsRoot, `${canvasId}-${exportId}.mp4`)); return;
+    }
+    if (req.method === "GET") { sendJson(res, 200, { export: publicCanvasExport(job) }); return; }
+    sendJson(res, 405, { message: "不支持的操作。" }); return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/canvases(?:\/[a-f0-9]{32})?$/)) {
+    const user = requireVolcanoVideoUser(req, res);
+    if (!user) return;
+    const id = req.url.match(/\/canvases\/([a-f0-9]{32})$/)?.[1];
+    if (!id && req.method === "GET") { sendJson(res, 200, { canvases: videoCanvases.list(user) }); return; }
+    if (!id && req.method === "POST") {
+      void readJsonBody(req).then((body) => sendJson(res, 201, { canvas: videoCanvases.create(body?.name, user) })).catch((error) => sendJson(res, 400, { message: error instanceof Error ? error.message : "创建画布失败。" })); return;
+    }
+    const canvas = id && videoCanvases.get(id, user);
+    if (!canvas) { sendJson(res, 404, { message: "画布不存在。" }); return; }
+    if (req.method === "GET") { sendJson(res, 200, { canvas }); return; }
+    if (req.method === "PATCH") {
+      void readJsonBody(req).then((body) => {
+        const changes = {
+          ...(body?.name === undefined ? {} : { name: body.name }),
+          ...(body?.graph === undefined ? {} : { graph: validateCanvasReferences(body.graph, user) }),
+          ...(body?.clips === undefined ? {} : { clips: validateCanvasClipReferences(body.clips, user) }),
+          ...(body?.aspectRatio === undefined ? {} : { aspectRatio: body.aspectRatio }),
+        };
+        sendJson(res, 200, { canvas: videoCanvases.update(id, user, changes) });
+      }).catch((error) => sendJson(res, 400, { message: error instanceof Error ? error.message : "保存画布失败。" })); return;
+    }
+    if (req.method === "DELETE") {
+      if ([...videoCanvasExportJobs.values()].some((job) => job.canvasId === id && job.accountId === user.accountId && ["queued", "running"].includes(job.status))) { sendJson(res, 409, { message: "画布正在导出，完成后再删除。" }); return; }
+      try {
+        videoCanvases.remove(id, user);
+        if (existsSync(videoCanvasExportsRoot)) for (const name of readdirSync(videoCanvasExportsRoot)) if (name.startsWith(`${id}-`) && /^[a-f0-9]{32}-[a-f0-9]{32}(?:\.tmp)?\.mp4$/.test(name)) unlinkSync(join(videoCanvasExportsRoot, name));
+        for (const [jobId, job] of videoCanvasExportJobs) if (job.canvasId === id && job.accountId === user.accountId) videoCanvasExportJobs.delete(jobId);
+        sendJson(res, 200, { ok: true });
+      } catch (error) { sendJson(res, 400, { message: error instanceof Error ? error.message : "删除画布失败。" }); }
+      return;
+    }
+    sendJson(res, 405, { message: "不支持的操作。" }); return;
+  }
+
+  if (req.url?.match(/^\/workbench\/volcano-video\/templates(?:\/[a-f0-9]{32})?$/)) {
+    const user = requireVolcanoVideoUser(req, res);
+    if (!user) return;
+    if (req.url === "/workbench/volcano-video/templates" && req.method === "GET") { sendJson(res, 200, { templates: videoTemplates.list(user).map((item) => publicVideoTemplate(item, user)) }); return; }
+    if (req.url === "/workbench/volcano-video/templates" && req.method === "POST") { void handleVideoTemplateCreate(req, res, user); return; }
+    const id = req.url.match(/\/templates\/([a-f0-9]{32})$/)?.[1];
+    const item = id && videoTemplates.get(id, user);
+    if (!item) { sendJson(res, 404, { message: "样片不存在。" }); return; }
+    if (req.method === "PATCH") { void handleVideoTemplateUpdate(req, res, id, user); return; }
+    if (req.method === "DELETE") { try { videoTemplates.remove(id, user); sendJson(res, 200, { ok: true }); } catch (error) { sendJson(res, 400, { message: error instanceof Error ? error.message : "删除样片失败。" }); } return; }
+    sendJson(res, 405, { message: "不支持的操作。" }); return;
   }
 
   if (req.url === "/workbench/volcano-video/tasks" && req.method === "GET") {
@@ -3013,7 +3424,9 @@ const httpServer = createServer((req, res) => {
   }
 
   if (req.url?.startsWith("/wavespeed/predictions/") && req.method === "GET") {
-    if (!requireUser(req, res)) return;
+    const user = requireUser(req, res);
+    if (!user) return;
+    if (!canUseModule(user, "image")) { sendJson(res, 403, { message: "你没有图片创作权限。" }); return; }
     void handlePredictionResult(req, res);
     return;
   }

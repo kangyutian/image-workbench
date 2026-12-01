@@ -1,9 +1,11 @@
 export type WorkbenchRole = "admin" | "user";
+export type WorkbenchModule = "image" | "video" | "cutout" | "print" | "suite" | "remix" | "official-video" | "assets";
 
 export interface WorkbenchUser {
   username: string;
   role: WorkbenchRole;
   volcanoVideoEnabled?: boolean;
+  modules?: WorkbenchModule[];
   createdAt?: string;
   lastLoginAt?: string | null;
 }
@@ -15,6 +17,7 @@ export interface UsageModelSummary {
   successCount: number;
   failureCount: number;
   resultCount: number;
+  providerTokens: number;
   amountUsd: number;
   billingPendingCount: number;
   billingFailedCount: number;
@@ -31,6 +34,7 @@ export interface UsageAccountSummary {
   successCount: number;
   failureCount: number;
   resultCount: number;
+  providerTokens: number;
   amountUsd: number;
   billingPendingCount: number;
   billingFailedCount: number;
@@ -44,7 +48,7 @@ export interface UsageSummary {
   totals: Omit<UsageAccountSummary, "accountId" | "username" | "status" | "role" | "models" | "billingPendingCount" | "billingFailedCount">;
   accounts: UsageAccountSummary[];
   range?: { from: string; to: string; groupBy: "day" | "week" | "month" } | null;
-  timeSeries?: Array<{ key: string; label: string; taskCount: number; imageTaskCount: number; videoTaskCount: number; successCount: number; failureCount: number; resultCount: number; amountUsd: number }>;
+  timeSeries?: Array<{ key: string; label: string; taskCount: number; imageTaskCount: number; videoTaskCount: number; successCount: number; failureCount: number; resultCount: number; amountUsd: number; providerTokens: number }>;
   sync: {
     running: boolean;
     lastStartedAt: string | null;
@@ -89,6 +93,12 @@ export async function setVolcanoVideoAccess(username: string, enabled: boolean):
   return (await request(`/admin/users/${encodeURIComponent(username)}/volcano-video-access`, {
     method: "PATCH",
     body: JSON.stringify({ enabled }),
+  })).user;
+}
+
+export async function setUserModules(username: string, modules: WorkbenchModule[]): Promise<WorkbenchUser> {
+  return (await request(`/admin/users/${encodeURIComponent(username)}/modules`, {
+    method: "PATCH", body: JSON.stringify({ modules }),
   })).user;
 }
 

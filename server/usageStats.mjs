@@ -35,7 +35,7 @@ function bucketKey(key, groupBy) {
 }
 
 function emptyTimeBucket(key, label = key) {
-  return { key, label, taskCount: 0, imageTaskCount: 0, videoTaskCount: 0, successCount: 0, failureCount: 0, resultCount: 0, amountUsd: 0 };
+  return { key, label, taskCount: 0, imageTaskCount: 0, videoTaskCount: 0, successCount: 0, failureCount: 0, resultCount: 0, amountUsd: 0, providerTokens: 0 };
 }
 
 function addAmountToTimeBucket(bucket, amount) {
@@ -85,6 +85,7 @@ function emptyAccount(accountId, username, status, role = null) {
     successCount: 0,
     failureCount: 0,
     resultCount: 0,
+    providerTokens: 0,
     amountUsd: 0,
     billingPendingCount: 0,
     billingFailedCount: 0,
@@ -100,6 +101,7 @@ function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
     if (entry.status === "done") bucket.successCount += 1;
     if (entry.status === "error" || entry.status === "cancelled") bucket.failureCount += 1;
     bucket.resultCount += Math.max(0, Number(entry.resultCount) || 0);
+    bucket.providerTokens += Math.max(0, Number(entry.providerTokens) || 0);
   }
   bucket.amountUsd = roundMoney(bucket.amountUsd + (Number(entry.amountUsd) || 0));
   if (entry.billingSync?.status === "pending") bucket.billingPendingCount += 1;
@@ -115,6 +117,7 @@ function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
       successCount: 0,
       failureCount: 0,
       resultCount: 0,
+      providerTokens: 0,
       amountUsd: 0,
       billingPendingCount: 0,
       billingFailedCount: 0,
@@ -126,6 +129,7 @@ function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
     if (entry.status === "done") model.successCount += 1;
     if (entry.status === "error" || entry.status === "cancelled") model.failureCount += 1;
     model.resultCount += Math.max(0, Number(entry.resultCount) || 0);
+    model.providerTokens += Math.max(0, Number(entry.providerTokens) || 0);
   }
   model.amountUsd = roundMoney(model.amountUsd + (Number(entry.amountUsd) || 0));
   if (entry.billingSync?.status === "pending") model.billingPendingCount += 1;
@@ -166,6 +170,7 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
           if (entry.status === "done") bucket.successCount += 1;
           if (entry.status === "error" || entry.status === "cancelled") bucket.failureCount += 1;
           bucket.resultCount += Math.max(0, Number(entry.resultCount) || 0);
+          bucket.providerTokens += Math.max(0, Number(entry.providerTokens) || 0);
         }
       }
       if (billingRecords.length > 0) {
@@ -190,6 +195,7 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
     totals.successCount += account.successCount;
     totals.failureCount += account.failureCount;
     totals.resultCount += account.resultCount;
+    totals.providerTokens += account.providerTokens;
     totals.amountUsd = roundMoney(totals.amountUsd + account.amountUsd);
   }
 
@@ -204,6 +210,7 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
       successCount: totals.successCount,
       failureCount: totals.failureCount,
       resultCount: totals.resultCount,
+      providerTokens: totals.providerTokens,
       amountUsd: totals.amountUsd,
     },
     accounts: accountList,

@@ -80,6 +80,7 @@ export async function runVolcanoVideoTask({
   storeResult,
   safetyIdentifier,
   loadFirstFrameDataUrl = async () => "",
+  resolveReferenceUrl = async (reference) => reference?.url || "",
   pollIntervalMs = 10_000,
   maxRuntimeMs = 172_800_000,
   wait = delay,
@@ -122,7 +123,8 @@ export async function runVolcanoVideoTask({
         ? await loadFirstFrameDataUrl(localTask.input.firstFrameImage)
         : "";
       const referenceDataUrls = await Promise.all((localTask.input?.referenceImages || []).map(loadFirstFrameDataUrl));
-      payload = volcanoVideoPayloadFor(localTask.input, safetyIdentifier, firstFrameDataUrl, referenceDataUrls);
+      const resolvedReferences = await Promise.all((localTask.input?.references || []).map((reference) => resolveReferenceUrl(reference, localTask)));
+      payload = volcanoVideoPayloadFor(localTask.input, safetyIdentifier, firstFrameDataUrl, referenceDataUrls, resolvedReferences);
     } catch (error) {
       await patch({ status: "error", error: errorMessage(error, "Invalid Seedance video input."), submissionUncertain: false });
       return makeReport(localTask);

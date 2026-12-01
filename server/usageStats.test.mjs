@@ -52,6 +52,7 @@ test("summarizes active zero-usage accounts and retains deleted-account ledger r
     successCount: 2,
     failureCount: 1,
     resultCount: 3,
+    providerTokens: 0,
     amountUsd: 0.44,
   });
   assert.equal(summary.accounts.find((account) => account.username === "zero").taskCount, 0);
@@ -59,8 +60,8 @@ test("summarizes active zero-usage accounts and retains deleted-account ledger r
   assert.equal(summary.accounts.find((account) => account.username === "alice").billingPendingCount, 1);
   assert.equal(summary.accounts.find((account) => account.username === "alice").billingFailedCount, 0);
   assert.deepEqual(summary.accounts.find((account) => account.username === "alice").models, [
-    { kind: "image", modelId: "grok-2-image", taskCount: 1, successCount: 1, failureCount: 0, resultCount: 2, amountUsd: 0.12, billingPendingCount: 0, billingFailedCount: 0 },
-    { kind: "video", modelId: "seedance-2-fast-image-to-video", taskCount: 1, successCount: 0, failureCount: 1, resultCount: 0, amountUsd: 0.25, billingPendingCount: 1, billingFailedCount: 0 },
+    { kind: "image", modelId: "grok-2-image", taskCount: 1, successCount: 1, failureCount: 0, resultCount: 2, providerTokens: 0, amountUsd: 0.12, billingPendingCount: 0, billingFailedCount: 0 },
+    { kind: "video", modelId: "seedance-2-fast-image-to-video", taskCount: 1, successCount: 0, failureCount: 1, resultCount: 0, providerTokens: 0, amountUsd: 0.25, billingPendingCount: 1, billingFailedCount: 0 },
   ]);
 });
 
@@ -107,7 +108,7 @@ test("filters usage by local date and buckets tasks and billing by day", () => {
   assert.equal(summary.totals.amountUsd, 0.12);
   assert.deepEqual(summary.timeSeries, [{
     key: "2026-08-02", label: "2026-08-02", taskCount: 1, imageTaskCount: 1, videoTaskCount: 0,
-    successCount: 1, failureCount: 0, resultCount: 2, amountUsd: 0.12,
+    successCount: 1, failureCount: 0, resultCount: 2, providerTokens: 0, amountUsd: 0.12,
   }]);
 });
 
@@ -115,4 +116,16 @@ test("normalizes valid usage ranges and rejects invalid date filters", () => {
   assert.deepEqual(normalizeUsageRange({ from: "2026-08-01", to: "2026-08-31", groupBy: "month" }), { from: "2026-08-01", to: "2026-08-31", groupBy: "month" });
   assert.throws(() => normalizeUsageRange({ from: "2026-08-32", to: "2026-08-31" }), /开始日期不能晚于结束日期|日期必须/);
   assert.throws(() => normalizeUsageRange({ from: "2026-08-31", to: "2026-08-01" }), /开始日期不能晚于结束日期/);
+});
+
+test("aggregates provider token usage on the task date in Beijing time", () => {
+  const summary = summarizeUsage({
+    trackingStartedAt: "2026-08-01T00:00:00.000Z",
+    range: { from: "2026-08-02", to: "2026-08-02", groupBy: "day" },
+    entries: [{ owner: "alice", kind: "video", modelId: "seedance", createdAt: "2026-08-01T16:01:00.000Z", status: "done", providerTokens: 420, billingRecords: [], billingSync: { status: "complete" } }],
+  });
+  assert.equal(summary.totals.providerTokens, 420);
+  assert.equal(summary.timeSeries[0].providerTokens, 420);
+  assert.equal(summary.accounts[0].models[0].providerTokens, 420);
+  assert.equal(summary.totals.amountUsd, 0);
 });

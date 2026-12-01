@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { recoveryAction, TaskScheduler } from "./taskScheduler.mjs";
 
+test("recovers an existing official-video provider task without treating it as unsubmitted", () => {
+  assert.equal(recoveryAction({ status: "running", providerTaskId: "existing-upstream-task" }), "enqueue");
+  assert.equal(recoveryAction({ status: "cancel_requested", providerTaskId: "existing-upstream-task" }), "enqueue");
+});
+
 test("recovers interrupted tasks without leaving pre-prediction work stuck", () => {
   assert.equal(recoveryAction({ status: "queued", predictionId: null }), "enqueue");
   assert.equal(recoveryAction({ status: "running", predictionId: null }), "requeue");

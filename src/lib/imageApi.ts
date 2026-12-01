@@ -295,11 +295,11 @@ async function createImageTask(request: GenerateRequest, images: Array<UploadedI
   return body.task as WorkbenchImageTask;
 }
 
-async function stageImageMedia(media: UploadedImage): Promise<StagedImage> {
+async function stageImageMedia(media: UploadedImage, module: "image" | "print"): Promise<StagedImage> {
   const body = await requestJson("/workbench/stage-image", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ media }),
+    body: JSON.stringify({ media, module }),
   });
   if (!body?.media?.stagedUploadId) throw new Error("图片暂存成功，但没有返回上传凭证。");
   return body.media as StagedImage;
@@ -326,8 +326,9 @@ async function waitForImageTask(id: string): Promise<GeneratedImage[]> {
 
 export async function generateImage(request: GenerateRequest): Promise<GeneratedImage[]> {
   const normalized = { ...request, count: Math.max(1, Math.min(8, request.count)) };
+  const stagingModule = normalized.preset === "print-extraction" ? "print" : "image";
   const images: StagedImage[] = [];
-  for (const image of normalized.images) images.push(await stageImageMedia(image));
+  for (const image of normalized.images) images.push(await stageImageMedia(image, stagingModule));
   const task = await createImageTask(normalized, images);
   return waitForImageTask(task.id);
 }

@@ -1,4 +1,4 @@
-export type VolcanoVideoModelId = "doubao-seedance-2.0" | "doubao-seedance-2.5";
+export type VolcanoVideoModelId = "doubao-seedance-2.0" | "doubao-seedance-2.0-mini" | "doubao-seedance-2.5" | "doubao-seedance-2.5-flash";
 export type VolcanoVideoStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
 export interface VolcanoVideoImageUpload {
@@ -26,6 +26,7 @@ export interface VolcanoVideoInput {
   generateAudio: boolean;
   firstFrameImage?: VolcanoVideoStagedImage;
   referenceImages?: VolcanoVideoStagedImage[];
+  references?: Array<{ type: "image" | "video" | "audio"; role?: "first_frame"; assetId?: string; url?: string; fileName?: string }>;
 }
 
 export interface VolcanoVideoTask {
@@ -47,9 +48,18 @@ export interface VolcanoVideoTask {
 
 export interface VolcanoVideoCapabilities {
   configured: boolean;
-  models: Array<{ id: VolcanoVideoModelId; label: string; minDuration: number; maxDuration: number }>;
+  models: Array<{ id: VolcanoVideoModelId; label: string; minDuration: number; maxDuration: number; maxImages: number; maxVideos: number; maxAudios: number; resolutions: string[] }>;
   ratios: string[];
   resolutions: string[];
+}
+
+export interface VideoTemplate {
+  id: string; name: string; owner: string; shared: boolean; canEdit: boolean;
+  settings: Pick<VolcanoVideoInput, "model" | "prompt" | "ratio" | "resolution" | "duration" | "generateAudio">;
+  referenceMode: "first-frame" | "reference";
+  references: Array<{ type: "image" | "video" | "audio"; role?: "first_frame"; assetId?: string; url?: string; fileName?: string }>;
+  assets: import("./assetApi").LibraryAsset[];
+  missingAssetCount: number;
 }
 
 async function request(path: string, init?: RequestInit) {
@@ -71,10 +81,26 @@ export async function loadVolcanoVideoTasks(): Promise<VolcanoVideoTask[]> {
   return Array.isArray(body.tasks) ? body.tasks : [];
 }
 
+export async function listVideoTemplates(): Promise<VideoTemplate[]> {
+  return (await request("/workbench/volcano-video/templates")).templates;
+}
+
+export async function saveVideoTemplate(taskId: string, name: string): Promise<VideoTemplate> {
+  return (await request("/workbench/volcano-video/templates", { method: "POST", body: JSON.stringify({ taskId, name }) })).template;
+}
+
+export async function updateVideoTemplate(id: string, changes: { shared: boolean }): Promise<VideoTemplate> {
+  return (await request(`/workbench/volcano-video/templates/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(changes) })).template;
+}
+
+export async function deleteVideoTemplate(id: string): Promise<void> {
+  await request(`/workbench/volcano-video/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
 export async function stageVolcanoVideoImage(media: VolcanoVideoImageUpload): Promise<VolcanoVideoStagedImage> {
   const body = await request("/workbench/stage-image", {
     method: "POST",
-    body: JSON.stringify({ media }),
+    body: JSON.stringify({ media, module: "official-video" }),
   });
   if (!body?.media?.stagedUploadId) throw new Error("首帧图片暂存成功，但没有返回上传凭证。");
   return body.media as VolcanoVideoStagedImage;

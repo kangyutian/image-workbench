@@ -58,6 +58,17 @@ test("persists the non-secret credential scope for video remix billing", () => {
   }
 });
 
+test("preserves provider token usage after updates and a ledger reload", () => {
+  const directory = mkdtempSync(join(tmpdir(), "workbench-provider-tokens-"));
+  const file = join(directory, "usage-ledger.json");
+  try {
+    const ledger = new UsageLedger({ file, startAt: "2026-08-10T00:00:00.000Z" });
+    ledger.upsertTask(task({ kind: "video", input: { provider: "volcano-official", modelId: "seedance" }, providerUsage: { total_tokens: 1234 } }));
+    ledger.upsertTask(task({ kind: "video", input: { provider: "volcano-official", modelId: "seedance" } }));
+    assert.equal(new UsageLedger({ file }).get("task-1").providerTokens, 1234);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("merges matched billing UUIDs and keeps billing state durable", () => {
   const directory = mkdtempSync(join(tmpdir(), "workbench-usage-billing-"));
   const file = join(directory, "usage-ledger.json");

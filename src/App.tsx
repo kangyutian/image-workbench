@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { cancelVideoTask, createVideoTask, loadVideoTasks, retryVideoTask, uploadVideoMedia, type VideoMedia, type VideoModelId, type VideoTask } from "./lib/videoApi";
+import { AssetLibraryWorkspace } from "./AssetLibraryWorkspace";
 import { createCutoutTask, loadCutoutTasks, type CutoutBackgroundMode, type CutoutTask } from "./lib/cutoutApi";
 import { createProductSuite, createProductSuitePromptSet, deleteProductSuitePromptSet, loadProductSuitePromptSets, loadProductSuites, previewProductSuitePrompts, productSuiteZipUrl, recoverProductSuiteBackground as recoverProductSuiteBackgroundApi, retryProductSuiteItem, updateProductSuitePromptSet, updateProductSuitePrompts } from "./lib/productSuiteApi";
 import { prepareProductSuiteImage } from "./lib/productSuiteImageCompression";
@@ -404,7 +405,9 @@ function App({ user }: { user: WorkbenchUser }) {
   const [resolution, setResolution] = useState<Resolution>("2k");
   const [quality, setQuality] = useState<Quality>("medium");
   const [tasks, setTasks] = useState<ImageTask[]>([]);
-  const [creationKind, setCreationKind] = useState<"image" | "video" | "official-video" | "cutout" | "print" | "suite" | "remix">("image");
+  const availableModules = user.modules || ["image", "video", "cutout", "print", "suite", "remix", ...(user.volcanoVideoEnabled ? ["official-video"] : [])];
+  type CreationKind = "image" | "video" | "official-video" | "cutout" | "print" | "suite" | "remix" | "assets";
+  const [creationKind, setCreationKind] = useState<CreationKind>(() => (availableModules[0] as CreationKind | undefined) || "image");
   const [cutoutTasks, setCutoutTasks] = useState<CutoutTask[]>([]);
   const [cutoutImage, setCutoutImage] = useState<UploadedImage | null>(null);
   const [cutoutPrompt, setCutoutPrompt] = useState("main product");
@@ -1109,6 +1112,7 @@ function App({ user }: { user: WorkbenchUser }) {
     updateTask(taskId, { status: "running", error: "", results: [] });
     try {
       const generated = await generateImage({
+        ...(task.preset === "print-extraction" ? { preset: task.preset } : {}),
         provider: task.provider,
         nanoModel: task.nanoModel,
         prompt: task.prompt,
@@ -1384,24 +1388,25 @@ function App({ user }: { user: WorkbenchUser }) {
       <header className="workbench-topbar image-workbench-topbar">
         <div className="image-workbench-brand"><span className="image-workbench-brand-mark"><ImagePlus size={14} /></span><strong>Batch Desk</strong></div>
         <nav className="workbench-nav" aria-label="创作类型">
-          <button className={creationKind === "image" ? "active" : ""} aria-pressed={creationKind === "image"} onClick={() => setCreationKind("image")} type="button">图片创作</button>
-          <button className={creationKind === "video" ? "active" : ""} aria-pressed={creationKind === "video"} onClick={() => setCreationKind("video")} type="button">视频创作</button>
-          {user.volcanoVideoEnabled && <button className={creationKind === "official-video" ? "active" : ""} aria-pressed={creationKind === "official-video"} onClick={() => setCreationKind("official-video")} type="button">火山官方视频</button>}
-          <button className={creationKind === "cutout" ? "active" : ""} aria-pressed={creationKind === "cutout"} onClick={() => setCreationKind("cutout")} type="button">产品抠图</button>
-          <button className={creationKind === "print" ? "active" : ""} aria-pressed={creationKind === "print"} onClick={() => setCreationKind("print")} type="button">印花提取</button>
-          <button className={creationKind === "suite" ? "active" : ""} aria-pressed={creationKind === "suite"} onClick={() => setCreationKind("suite")} type="button">商品套图</button>
-          <button className={creationKind === "remix" ? "active" : ""} aria-pressed={creationKind === "remix"} onClick={() => setCreationKind("remix")} type="button">视频再生</button>
+          {availableModules.includes("image") && <button className={creationKind === "image" ? "active" : ""} aria-pressed={creationKind === "image"} onClick={() => setCreationKind("image")} type="button">图片创作</button>}
+          {availableModules.includes("video") && <button className={creationKind === "video" ? "active" : ""} aria-pressed={creationKind === "video"} onClick={() => setCreationKind("video")} type="button">视频创作</button>}
+          {availableModules.includes("official-video") && <button className={creationKind === "official-video" ? "active" : ""} aria-pressed={creationKind === "official-video"} onClick={() => setCreationKind("official-video")} type="button">火山官方视频</button>}
+          {availableModules.includes("cutout") && <button className={creationKind === "cutout" ? "active" : ""} aria-pressed={creationKind === "cutout"} onClick={() => setCreationKind("cutout")} type="button">产品抠图</button>}
+          {availableModules.includes("print") && <button className={creationKind === "print" ? "active" : ""} aria-pressed={creationKind === "print"} onClick={() => setCreationKind("print")} type="button">印花提取</button>}
+          {availableModules.includes("suite") && <button className={creationKind === "suite" ? "active" : ""} aria-pressed={creationKind === "suite"} onClick={() => setCreationKind("suite")} type="button">商品套图</button>}
+          {availableModules.includes("remix") && <button className={creationKind === "remix" ? "active" : ""} aria-pressed={creationKind === "remix"} onClick={() => setCreationKind("remix")} type="button">视频再生</button>}
+          {availableModules.includes("assets") && <button className={creationKind === "assets" ? "active" : ""} aria-pressed={creationKind === "assets"} onClick={() => setCreationKind("assets")} type="button">素材库</button>}
         </nav>
         <div className="workbench-top-actions"><span>使用指南</span><span className="balance-badge">余额&nbsp; 1,250</span><span className="account-orb">W</span></div>
       </header>
-      <div className={`workbench-layout ${creationKind === "image" ? "image-workbench-layout" : ""}`}>
+      {availableModules.length === 0 ? <p>当前账号尚未开通模块，请联系管理员。</p> : <div className={`workbench-layout ${creationKind === "image" ? "image-workbench-layout" : ""}`}>
         <div className="workbench-main">
-          {creationKind !== "remix" && creationKind !== "official-video" && <header className="topbar page-heading">
+          {creationKind !== "remix" && creationKind !== "official-video" && creationKind !== "assets" && <header className="topbar page-heading">
             <div><p className="eyebrow">AI Workbench</p><h1>{creationTitle}</h1><span className="page-subtitle">多任务并行创作，结果统一管理</span></div>
             <div className="status-strip"><span>{tasks.length + videoTasks.length + cutoutTasks.length}/{MAX_TASKS} 个任务</span><span>{resultCount} 张结果图</span><span>运行中 {activeImageCount + activeVideoCount}</span></div>
           </header>}
 
-      {creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace /> : creationKind === "image" ? <section className="image-batch-desk">
+      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace /> : creationKind === "image" ? <section className="image-batch-desk">
         <div className="batch-heading">
           <div>
             <p className="eyebrow">Batch</p>
@@ -1876,7 +1881,7 @@ function App({ user }: { user: WorkbenchUser }) {
       </section>}
       {creationKind === "suite" && renderProductSuiteQueue()}
         </div>
-      </div>
+      </div>}
     </main>
   );
 }

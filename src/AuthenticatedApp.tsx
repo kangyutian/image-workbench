@@ -1,7 +1,13 @@
 import { FormEvent, useEffect, useState } from "react";
 import { BarChart3, Image, Loader2, LogOut, Plus, RefreshCw, ShieldCheck, ShieldOff, Trash2, Users, X } from "lucide-react";
 import App from "./App";
-import { createUser, deleteUser, getCurrentUser, getUsageSummary, listUsers, setVolcanoVideoAccess, signIn, signOut, syncUsage, type UsageAccountSummary, type UsageSummary, type WorkbenchRole, type WorkbenchUser } from "./authApi";
+import { createUser, deleteUser, getCurrentUser, getUsageSummary, listUsers, setUserModules, signIn, signOut, syncUsage, type UsageAccountSummary, type UsageSummary, type WorkbenchModule, type WorkbenchRole, type WorkbenchUser } from "./authApi";
+
+const MODULE_OPTIONS: Array<{ id: WorkbenchModule; label: string }> = [
+  { id: "image", label: "图片创作" }, { id: "video", label: "视频创作" }, { id: "official-video", label: "火山官方视频" },
+  { id: "cutout", label: "产品抠图" }, { id: "print", label: "印花提取" }, { id: "suite", label: "商品套图" },
+  { id: "remix", label: "视频再生" }, { id: "assets", label: "素材库" },
+];
 
 type View = "workbench" | "users" | "usage";
 
@@ -63,10 +69,12 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
     if (!window.confirm(`删除用户 ${user.username}？此操作无法撤销。`)) return;
     try { await deleteUser(user.username); await refresh(); } catch (cause) { setError(cause instanceof Error ? cause.message : "Unable to delete user."); }
   }
-  async function toggleVolcanoVideo(user: WorkbenchUser) {
+  async function toggleModule(user: WorkbenchUser, module: WorkbenchModule) {
     setAccessSaving(user.username); setError("");
-    try { await setVolcanoVideoAccess(user.username, !user.volcanoVideoEnabled); await refresh(); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "无法更新火山官方视频权限。"); }
+    const current = user.modules || [];
+    const next = current.includes(module) ? current.filter(item => item !== module) : [...current, module];
+    try { await setUserModules(user.username, next); await refresh(); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "无法更新模块权限。"); }
     finally { setAccessSaving(""); }
   }
   const activeUsers = users.length;
@@ -76,9 +84,9 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
     <section className="user-summary"><div><span>用户总数</span><strong>{users.length} 人</strong></div><div><span>活跃用户</span><strong>{activeUsers} 人</strong></div><button className="create-user-button" onClick={() => setShowCreate(true)}><Plus size={19} />新增用户</button></section>
     {error && <p className="inline-error">{error}</p>}
     <section className="user-table-wrap">
-      <div className="user-table" role="table"><div className="user-row user-table-head" role="row"><span>用户名</span><span>角色</span><span>创建时间</span><span>最近登录</span><span>状态</span><span>火山官方视频</span><span>操作</span></div>
+      <div className="user-table" role="table"><div className="user-row user-table-head" role="row"><span>用户名</span><span>角色</span><span>创建时间</span><span>最近登录</span><span>状态</span><span>模块权限</span><span>操作</span></div>
       {loading ? <div className="user-loading"><Loader2 className="spin" size={20} />正在加载用户</div> : users.map((user) => <div className="user-row" role="row" key={user.username}>
-        <strong>{user.username}</strong><span>{user.role === "admin" ? "管理员" : "普通用户"}</span><span>{formatDate(user.createdAt)}</span><span>{user.lastLoginAt ? formatDate(user.lastLoginAt) : "尚未登录"}</span><span><i className="status-dot" />活跃</span><span>{user.role === "admin" ? <small className="admin-default-access">管理员默认</small> : <button className={`access-toggle ${user.volcanoVideoEnabled ? "enabled" : ""}`} type="button" aria-pressed={Boolean(user.volcanoVideoEnabled)} title={user.volcanoVideoEnabled ? "撤销火山官方视频权限" : "开通火山官方视频权限"} disabled={accessSaving === user.username} onClick={() => void toggleVolcanoVideo(user)}>{user.volcanoVideoEnabled ? <><ShieldCheck size={15} />已开通</> : <><ShieldOff size={15} />未开通</>}</button>}</span><span>{user.username !== currentUser.username && <button className="icon-danger" title={`删除 ${user.username}`} onClick={() => void removeUser(user)}><Trash2 size={17} /></button>}</span>
+        <strong>{user.username}</strong><span>{user.role === "admin" ? "管理员" : "普通用户"}</span><span>{formatDate(user.createdAt)}</span><span>{user.lastLoginAt ? formatDate(user.lastLoginAt) : "尚未登录"}</span><span><i className="status-dot" />活跃</span><span>{user.role === "admin" ? <small className="admin-default-access">全部模块</small> : <details><summary>配置模块（{(user.modules || []).length}）</summary>{MODULE_OPTIONS.map(option => <label key={option.id} style={{ display: "flex", gap: 6, padding: "4px 0", whiteSpace: "nowrap" }}><input type="checkbox" checked={(user.modules || []).includes(option.id)} disabled={accessSaving === user.username} onChange={() => void toggleModule(user, option.id)} />{option.label}</label>)}</details>}</span><span>{user.username !== currentUser.username && <button className="icon-danger" title={`删除 ${user.username}`} onClick={() => void removeUser(user)}><Trash2 size={17} /></button>}</span>
       </div>)}</div>
     </section>
     {showCreate && <div className="modal-backdrop" role="presentation"><form className="user-dialog" onSubmit={addUser}><header><div><p className="eyebrow">New user</p><h2>新增用户</h2></div><button type="button" className="icon-button" title="关闭" onClick={() => setShowCreate(false)}><X size={19} /></button></header><label className="field"><span>用户名</span><input value={username} onChange={(event) => setUsername(event.target.value)} pattern="[A-Za-z0-9_.-]{3,48}" required /></label><label className="field"><span>初始密码</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} minLength={10} required /></label><label className="field"><span>角色</span><select value={role} onChange={(event) => setRole(event.target.value as WorkbenchRole)}><option value="user">普通用户</option><option value="admin">管理员</option></select></label><footer><button type="button" className="secondary-button" onClick={() => setShowCreate(false)}>取消</button><button className="create-user-button" disabled={saving}>{saving ? "创建中" : "创建用户"}</button></footer></form></div>}
@@ -192,9 +200,9 @@ function UsageManagement() {
         <label className="usage-date-field"><span>统计粒度</span><select value={groupBy} onChange={(event) => setGroupBy(event.target.value as typeof groupBy)}><option value="day">按日</option><option value="week">按周</option><option value="month">按月</option></select></label>
         <button className="primary usage-apply-button" type="button" onClick={() => applyRange("custom")}>应用筛选</button>
       </section>
-      {usage.timeSeries && <section className="usage-trend-panel"><div className="usage-trend-heading"><div><p className="eyebrow">Time trend</p><h2>用量趋势</h2></div><span>{usage.range?.from} 至 {usage.range?.to}</span></div><div className="usage-trend-chart">{usage.timeSeries.map((point) => { const max = Math.max(...usage.timeSeries!.map((item) => item.amountUsd), 0.000001); return <div className="usage-trend-bar" key={point.key} title={`${point.label}：${formatUsageUsd(point.amountUsd)}，${point.taskCount} 个任务`}><div className="usage-trend-value">{point.amountUsd ? formatUsageUsd(point.amountUsd) : ""}</div><div className="usage-trend-fill" style={{ height: `${Math.max(4, point.amountUsd / max * 100)}%` }} /><small>{point.label}</small></div>; })}</div></section>}
+      {usage.timeSeries && <section className="usage-trend-panel"><div className="usage-trend-heading"><div><p className="eyebrow">Time trend</p><h2>用量趋势</h2></div><span>{usage.range?.from} 至 {usage.range?.to}</span></div><div className="usage-trend-chart">{usage.timeSeries.map((point) => { const max = Math.max(...usage.timeSeries!.map((item) => item.amountUsd), 0.000001); return <div className="usage-trend-bar" key={point.key} title={`${point.label}：${formatUsageUsd(point.amountUsd)}，${point.taskCount} 个任务，${(point.providerTokens || 0).toLocaleString()} tokens`}><div className="usage-trend-value">{point.amountUsd ? formatUsageUsd(point.amountUsd) : ""}</div><div className="usage-trend-fill" style={{ height: `${Math.max(4, point.amountUsd / max * 100)}%` }} /><small>{point.label}{point.providerTokens > 0 ? ` · ${point.providerTokens.toLocaleString()} tokens` : ""}</small></div>; })}</div></section>}
       <section className="usage-summary-grid">
-        <div><span>累计实际费用</span><strong>{formatUsageUsd(usage.totals.amountUsd)}</strong></div>
+        <div><span>累计实际费用</span><strong>{formatUsageUsd(usage.totals.amountUsd)}</strong><small>火山视频：{(usage.totals.providerTokens || 0).toLocaleString()} tokens（费用待对账）</small></div>
         <div><span>累计任务</span><strong>{usage.totals.taskCount}</strong><small>{usage.totals.imageTaskCount} 图片 · {usage.totals.videoTaskCount} 视频</small></div>
         <div><span>使用账号</span><strong>{usage.accounts.filter((account) => account.taskCount > 0).length}</strong><small>共 {usage.accounts.length} 个账号</small></div>
         <div><span>待同步账单</span><strong>{usage.pendingSyncCount}</strong><small>{usage.lastSyncedAt ? `上次同步：${formatDate(usage.lastSyncedAt)}` : "尚未同步"}</small></div>

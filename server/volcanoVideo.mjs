@@ -1,7 +1,9 @@
 export const VOLCANO_VIDEO_API_BASE_URL = "https://zhenze-huhehaote.cmecloud.cn";
 export const VOLCANO_VIDEO_MODELS = Object.freeze({
-  "doubao-seedance-2.0": Object.freeze({ label: "Seedance 2.0", minDuration: 4, maxDuration: 15 }),
-  "doubao-seedance-2.5": Object.freeze({ label: "Seedance 2.5", minDuration: 4, maxDuration: 30 }),
+  "doubao-seedance-2.0": Object.freeze({ label: "Seedance 2.0", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p", "1080p"] }),
+  "doubao-seedance-2.0-mini": Object.freeze({ label: "Seedance 2.0 Mini", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
+  "doubao-seedance-2.5": Object.freeze({ label: "Seedance 2.5", minDuration: 4, maxDuration: 30, maxImages: 30, maxVideos: 10, maxAudios: 10, resolutions: ["480p", "720p", "1080p"] }),
+  "doubao-seedance-2.5-flash": Object.freeze({ label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, maxImages: 10, maxVideos: 5, maxAudios: 5, resolutions: ["480p", "720p"] }),
 });
 
 const RATIOS = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9", "adaptive"]);
@@ -30,10 +32,17 @@ export function normalizeVolcanoVideoInput(input = {}) {
     };
   }
   if (Array.isArray(input.referenceImages)) defaults.referenceImages = input.referenceImages.map(image => ({ stagedUploadId: String(image?.stagedUploadId || ""), stagedPath: String(image?.stagedPath || ""), fileName: String(image?.fileName || ""), mimeType: String(image?.mimeType || ""), size: Number(image?.size || 0) }));
+  if (Array.isArray(input.references)) defaults.references = input.references.map((item) => ({
+    type: String(item?.type || ""),
+    ...(item?.role === "first_frame" ? { role: "first_frame" } : {}),
+    ...(typeof item?.url === "string" ? { url: item.url.trim() } : {}),
+    ...(typeof item?.assetId === "string" ? { assetId: item.assetId } : {}),
+    ...(typeof item?.fileName === "string" ? { fileName: item.fileName.slice(0, 160) } : {}),
+  }));
   if (RATIOS.has(input.ratio)) defaults.ratio = input.ratio;
   if (RESOLUTIONS.has(input.resolution)) defaults.resolution = input.resolution;
   if (input.duration !== undefined && input.duration !== null && input.duration !== "") defaults.duration = Number(input.duration);
-  if (defaults.model === "doubao-seedance-2.5" && defaults.firstFrameImage) defaults.ratio = "adaptive";
+  if (defaults.model.startsWith("doubao-seedance-2.5") && defaults.firstFrameImage) defaults.ratio = "adaptive";
   return defaults;
 }
 
@@ -42,13 +51,41 @@ export function validateVolcanoVideoInput(input = {}) {
   const model = VOLCANO_VIDEO_MODELS[normalized.model] || VOLCANO_VIDEO_MODELS["doubao-seedance-2.0"];
   const errors = [];
   if (!Object.hasOwn(VOLCANO_VIDEO_MODELS, normalized.model)) errors.push("请选择有效的 Seedance 模型。");
-  if (!normalized.prompt) errors.push("请输入提示词。");
+  const referenceCount = (normalized.references || []).length + (normalized.referenceImages || []).length + Number(Boolean(normalized.firstFrameImage));
+  if (!normalized.prompt && referenceCount === 0) errors.push("请输入提示词或添加参考素材。");
   if (normalized.prompt.length > 2000) errors.push("提示词不能超过 2000 个字符。");
   if (!Number.isInteger(normalized.duration) || (normalized.duration !== -1 && (normalized.duration < model.minDuration || normalized.duration > model.maxDuration))) {
     errors.push(`${model.label} 时长须为 ${model.minDuration}–${model.maxDuration} 秒，或选择智能时长。`);
   }
+  if (input.references !== undefined && !Array.isArray(input.references)) errors.push("参考素材无效。");
+  const references = normalized.references || [];
+  for (const [type, limit] of [["image", model.maxImages], ["video", model.maxVideos], ["audio", model.maxAudios]]) {
+    const stagedCount = type === "image" ? (normalized.referenceImages || []).length + Number(Boolean(normalized.firstFrameImage)) : 0;
+    if (references.filter((item) => item.type === type).length + stagedCount > limit) errors.push(`${model.label}最多支持 ${limit} 个${type === "image" ? "图片" : type === "video" ? "视频" : "音频"}参考素材。`);
+  }
+  if (references.some((item) => !["image", "video", "audio"].includes(item.type))) errors.push("参考素材类型无效。");
+  for (const item of references) {
+    const validAssetId = typeof item.assetId === "string" && /^[a-f0-9]{32}$/.test(item.assetId);
+    const validUrl = typeof item.url === "string" && item.url.length <= 4096 && (() => {
+      try {
+        const parsed = new URL(item.url);
+        const host = parsed.hostname.toLowerCase();
+        return parsed.protocol === "https:" && !parsed.username && !parsed.password
+          && host !== "localhost" && !host.endsWith(".localhost") && !host.endsWith(".local")
+          && !host.endsWith(".internal") && !/^(127\.|10\.|192\.168\.|169\.254\.)/.test(host);
+      } catch { return false; }
+    })();
+    if (!validAssetId && !validUrl) errors.push("参考素材须选择已上传文件或可公开访问的 HTTPS 链接。");
+    if (item.role !== undefined && (item.type !== "image" || item.role !== "first_frame")) errors.push("参考图片用途无效。");
+    if (validAssetId && item.url) errors.push("参考素材只能使用已上传文件或外部链接其中一种方式。");
+    if (validAssetId && item.type === "audio") errors.push("音频参考请使用可公开访问的 HTTPS 链接。");
+  }
+  if (references.some((item) => item.type === "audio") && normalized.model.startsWith("doubao-seedance-2.0")
+    && !references.some((item) => item.type === "image" || item.type === "video")
+    && !(normalized.referenceImages || []).length && !normalized.firstFrameImage) errors.push("Seedance 2.0 音频参考必须搭配图片或视频。");
   if (input.ratio !== undefined && !RATIOS.has(input.ratio)) errors.push("视频比例无效。");
   if (input.resolution !== undefined && !RESOLUTIONS.has(input.resolution)) errors.push("视频分辨率无效。");
+  if (!model.resolutions.includes(normalized.resolution)) errors.push(`${model.label}仅支持 ${model.resolutions.join("、")} 分辨率。`);
   if (input.generateAudio !== undefined && typeof input.generateAudio !== "boolean") errors.push("音频设置无效。");
   if (input.firstFrameImage !== undefined && input.firstFrameImage !== null) {
     const image = input.firstFrameImage;
@@ -61,7 +98,7 @@ export function validateVolcanoVideoInput(input = {}) {
     }
   }
   if (input.referenceImages !== undefined) {
-    if (!Array.isArray(input.referenceImages) || input.referenceImages.length > 5) errors.push("参考图片最多上传 5 张。");
+    if (!Array.isArray(input.referenceImages) || input.referenceImages.length > model.maxImages) errors.push(`${model.label}最多支持 ${model.maxImages} 张参考图片。`);
     else {
       if (input.firstFrameImage && input.referenceImages.length) errors.push("首帧和参考图不能同时使用。");
       if (input.referenceImages.some(image => !image || !/^[A-Za-z0-9_-]{1,100}$/.test(String(image.stagedUploadId || "")) || !String(image.mimeType || "").startsWith("image/") || !Number.isFinite(Number(image.size)) || Number(image.size) <= 0 || Number(image.size) >= 30 * 1024 * 1024)) errors.push("参考图片无效，请重新上传。");
@@ -71,7 +108,7 @@ export function validateVolcanoVideoInput(input = {}) {
   return errors;
 }
 
-export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstFrameDataUrl = "", referenceDataUrls = []) {
+export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstFrameDataUrl = "", referenceDataUrls = [], resolvedReferences = []) {
   const normalized = normalizeVolcanoVideoInput(input);
   const errors = validateVolcanoVideoInput(input);
   if (errors.length) throw new Error(errors[0]);
@@ -79,12 +116,20 @@ export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstF
   if (firstFrameDataUrl && !/^data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(firstFrameDataUrl)) {
     throw new Error("首帧图片数据无效，请重新上传后再试。");
   }
-  const content = [{ type: "text", text: normalized.prompt }];
+  const content = normalized.prompt ? [{ type: "text", text: normalized.prompt }] : [];
   if (firstFrameDataUrl) {
     content.push({ type: "image_url", image_url: { url: firstFrameDataUrl }, role: "first_frame" });
   }
   if ((normalized.referenceImages || []).length !== referenceDataUrls.length || referenceDataUrls.some(url => !/^data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(url))) throw new Error("参考图片数据无效，请重新上传。");
   for (const url of referenceDataUrls) content.push({ type: "image_url", image_url: { url }, role: "reference_image" });
+  const references = normalized.references || [];
+  if (references.length !== resolvedReferences.length) throw new Error("参考素材数据不完整，请重新选择素材后再试。");
+  for (const [index, reference] of references.entries()) {
+    const url = resolvedReferences[index];
+    if (typeof url !== "string" || !/^https:\/\//i.test(url)) throw new Error("参考素材链接无效。");
+    const field = `${reference.type}_url`;
+    content.push({ type: field, [field]: { url }, role: reference.role || `reference_${reference.type}` });
+  }
   const payload = {
     model: normalized.model,
     content,

@@ -1,5 +1,5 @@
 function hasPredictionIds(task) {
-  return Boolean(task?.predictionId) || (Array.isArray(task?.predictionIds) && task.predictionIds.length > 0);
+  return Boolean(task?.predictionId || task?.providerTaskId) || (Array.isArray(task?.predictionIds) && task.predictionIds.length > 0);
 }
 
 export function recoveryAction(task) {
