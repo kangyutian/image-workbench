@@ -2030,9 +2030,8 @@ function requireVolcanoVideoUser(req, res) {
 
 function volcanoVideoClient() {
   return createVolcanoVideoClient({
-    apiKey: process.env.CME_SEEDANCE_API_KEY,
-    baseUrl: process.env.CME_SEEDANCE_API_BASE_URL,
-    timeoutMs: Number(process.env.CME_SEEDANCE_REQUEST_TIMEOUT_MS || 120_000),
+    apiKey: process.env.ARK_API_KEY,
+    timeoutMs: Number(process.env.ARK_VIDEO_REQUEST_TIMEOUT_MS || 120_000),
   });
 }
 
@@ -2041,7 +2040,7 @@ function handleVolcanoVideoCapabilities(req, res) {
   if (!user) return;
   sendJson(res, 200, {
     capabilities: {
-      configured: Boolean(String(process.env.CME_SEEDANCE_API_KEY || "").trim()),
+      configured: Boolean(String(process.env.ARK_API_KEY || "").trim()),
       models: Object.entries(VOLCANO_VIDEO_MODELS).filter(([, model]) => Boolean(model.apiModelId)).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration, maxImages: model.maxImages, maxVideos: model.maxVideos, maxAudios: model.maxAudios, resolutions: model.resolutions })),
       unavailableModels: Object.values(VOLCANO_VIDEO_MODELS).filter(model => !model.apiModelId).map(model => model.label),
       ratios: ["adaptive", "16:9", "4:3", "1:1", "3:4", "9:16", "21:9"],
@@ -2130,7 +2129,7 @@ async function handleVolcanoVideoTaskCreate(req, res) {
       sendJson(res, 200, { task: publicTask(existing) });
       return;
     }
-    if (!String(process.env.CME_SEEDANCE_API_KEY || "").trim()) throw Object.assign(new Error("官方视频服务尚未配置，请联系管理员。"), { statusCode: 503 });
+    if (!String(process.env.ARK_API_KEY || "").trim()) throw Object.assign(new Error("火山方舟视频服务尚未配置，请联系管理员。"), { statusCode: 503 });
     const queued = enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint);
     sendJson(res, queued.created ? 202 : 200, { task: publicTask(queued.task) });
   } catch (error) {
@@ -2214,7 +2213,7 @@ async function handleVolcanoVideoTaskCancel(req, res, owner) {
     sendJson(res, 200, { task: publicTask(cancelled) });
   } catch (error) {
     const statusCode = Number(error?.statusCode || 502);
-    sendJson(res, statusCode, { message: statusCode === 409 ? "该任务已开始生成，移动云不支持取消。" : "暂时无法向移动云确认取消状态，请稍后重试。" });
+    sendJson(res, statusCode, { message: statusCode === 409 ? "该任务已开始生成，火山方舟暂不支持取消。" : "暂时无法向火山方舟确认取消状态，请稍后重试。" });
   }
 }
 
@@ -2223,7 +2222,7 @@ async function handleVolcanoVideoTaskRetry(req, res, owner) {
   const task = taskStore.get(id);
   if (!isVolcanoVideoTask(task) || !ownsTask(task, owner)) return sendJson(res, 404, { message: "视频任务不存在。" });
   if (!canUseVolcanoVideo(owner)) return sendJson(res, 403, { message: "你尚未获得火山官方视频的使用权限。" });
-  if (!String(process.env.CME_SEEDANCE_API_KEY || "").trim()) return sendJson(res, 503, { message: "官方视频服务尚未配置，请联系管理员。" });
+  if (!String(process.env.ARK_API_KEY || "").trim()) return sendJson(res, 503, { message: "火山方舟视频服务尚未配置，请联系管理员。" });
   if (task.resumeAvailable && task.providerTaskId) {
     const resumed = patchTaskAndUsage(task.id, { status: "queued", error: "", warning: "" });
     taskScheduler.enqueue(resumed);

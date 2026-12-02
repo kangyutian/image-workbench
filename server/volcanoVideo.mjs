@@ -1,11 +1,10 @@
-export const VOLCANO_VIDEO_API_BASE_URL = "https://zhenze-huhehaote.cmecloud.cn";
+export const VOLCANO_VIDEO_API_BASE_URL = "https://ark.cn-beijing.volces.com";
 export const VOLCANO_VIDEO_MODELS = Object.freeze({
-  // CME has its own model catalog. Use its IDs instead of Volcano Ark's versioned IDs.
-  "doubao-seedance-2.0": Object.freeze({ apiModelId: "gdmz/doubao-seedance-2.0", label: "Seedance 2.0", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p", "1080p"] }),
-  "doubao-seedance-2.0-fast": Object.freeze({ available: false, label: "Seedance 2.0 Fast", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
-  "doubao-seedance-2.0-mini": Object.freeze({ available: false, label: "Seedance 2.0 Mini", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
-  "doubao-seedance-2.5": Object.freeze({ apiModelId: "doubao-seedance-2.5", label: "Seedance 2.5", minDuration: 4, maxDuration: 30, maxImages: 30, maxVideos: 10, maxAudios: 10, resolutions: ["480p", "720p", "1080p"] }),
-  "doubao-seedance-2.5-flash": Object.freeze({ available: false, label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, maxImages: 10, maxVideos: 5, maxAudios: 5, resolutions: ["480p", "720p"] }),
+  "doubao-seedance-2.0": Object.freeze({ apiModelId: "doubao-seedance-2-0-260128", label: "Seedance 2.0", minDuration: 4, maxDuration: 15, maxImages: 5, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p", "1080p"] }),
+  "doubao-seedance-2.0-fast": Object.freeze({ apiModelId: "doubao-seedance-2-0-fast-260128", label: "Seedance 2.0 Fast", minDuration: 4, maxDuration: 15, maxImages: 5, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
+  "doubao-seedance-2.0-mini": Object.freeze({ apiModelId: "doubao-seedance-2-0-mini-260615", label: "Seedance 2.0 Mini", minDuration: 4, maxDuration: 15, maxImages: 5, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
+  "doubao-seedance-2.5": Object.freeze({ apiModelId: "doubao-seedance-2-5-260628", label: "Seedance 2.5", minDuration: 4, maxDuration: 30, maxImages: 5, maxVideos: 10, maxAudios: 10, resolutions: ["480p", "720p", "1080p"] }),
+  "doubao-seedance-2.5-flash": Object.freeze({ apiModelId: "doubao-seedance-2-5-flash-261115", label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, maxImages: 5, maxVideos: 5, maxAudios: 5, resolutions: ["480p", "720p"] }),
 });
 
 const RATIOS = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9", "adaptive"]);
@@ -54,7 +53,7 @@ export function validateVolcanoVideoInput(input = {}) {
   const model = selectedModel || VOLCANO_VIDEO_MODELS["doubao-seedance-2.0"];
   const errors = [];
   if (!selectedModel) errors.push("请选择有效的 Seedance 模型。");
-  else if (!selectedModel.apiModelId) errors.push(`${selectedModel.label}目前未在移动云上游模型目录中提供。`);
+  else if (!selectedModel.apiModelId) errors.push(`${selectedModel.label}目前未在火山方舟上游模型目录中提供。`);
   const referenceCount = (normalized.references || []).length + (normalized.referenceImages || []).length + Number(Boolean(normalized.firstFrameImage));
   if (!normalized.prompt && referenceCount === 0) errors.push("请输入提示词或添加参考素材。");
   if (normalized.prompt.length > 2000) errors.push("提示词不能超过 2000 个字符。");
@@ -164,10 +163,10 @@ export function createVolcanoVideoClient({
   timeoutMs = 30_000,
 } = {}) {
   const key = String(apiKey || "").trim();
-  if (!key) throw new Error("移动云 Seedance API Key 未配置。");
+  if (!key) throw new Error("火山方舟 API Key 未配置。");
   const endpoint = new URL(baseUrl);
-  if (endpoint.protocol !== "https:") throw new Error("移动云 API 地址必须使用 HTTPS。");
-  if (endpoint.pathname !== "/" || endpoint.search || endpoint.hash) throw new Error("移动云 API 地址只能包含主机名。");
+  if (endpoint.protocol !== "https:") throw new Error("火山方舟 API 地址必须使用 HTTPS。");
+  if (endpoint.pathname !== "/" || endpoint.search || endpoint.hash) throw new Error("火山方舟 API 地址只能包含主机名。");
   if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持 HTTP 请求。");
   const base = endpoint.toString().replace(/\/$/, "");
 
@@ -180,7 +179,7 @@ export function createVolcanoVideoClient({
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const error = new Error(payload?.error?.message || payload?.message || `移动云 Seedance 请求失败（HTTP ${response.status}）。`);
+      const error = new Error(payload?.error?.message || payload?.message || `火山方舟视频请求失败（HTTP ${response.status}）。`);
       error.statusCode = response.status;
       error.providerCode = payload?.error?.code || null;
       throw error;
