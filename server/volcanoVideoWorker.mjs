@@ -20,7 +20,7 @@ function isLocallyCancelled(task) {
 
 function videoUrlFrom(response) {
   const visit = (value) => {
-    if (typeof value === "string") return "";
+    if (typeof value === "string") return /^https?:\/\//i.test(value) ? value : "";
     if (Array.isArray(value)) {
       for (const item of value) {
         const found = visit(item);
@@ -33,7 +33,7 @@ function videoUrlFrom(response) {
     for (const key of ["video_url", "videoUrl", "output_url", "url"]) {
       if (typeof value[key] === "string" && value[key]) return value[key];
     }
-    for (const key of ["content", "output", "data", "video", "result"]) {
+    for (const key of ["outputs", "content", "output", "data", "video", "result"]) {
       const found = visit(value[key]);
       if (found) return found;
     }
@@ -225,7 +225,7 @@ export async function runVolcanoVideoTask({
     }
 
     if (status === "error") {
-      const providerError = response?.error?.message || response?.message;
+      const providerError = response?.error?.message || response?.error || response?.message;
       const error = providerError || `Seedance task ${fields.providerStatus}.`;
       await patch({ status: "error", error, resumeAvailable: false, retryable: true });
       return makeReport(localTask);
