@@ -115,7 +115,7 @@ function UsageAccountRow({ account }: { account: UsageAccountSummary }) {
     </summary>
     <div className="usage-model-detail">
       {account.models.length === 0 ? <span className="muted">暂无任务记录</span> : account.models.map((model) => <div className="usage-model-row" key={`${model.kind}:${model.modelId}`}>
-        <span><strong>{model.modelId}</strong><small>{model.billingFailedCount > 0 ? `账单失败 ${model.billingFailedCount}` : model.billingPendingCount > 0 ? `账单待同步 ${model.billingPendingCount}` : model.kind === "image" ? "图片" : "视频"}</small></span>
+        <span><strong>{model.modelId}</strong><small>{model.billingFailedCount > 0 ? `账单失败 ${model.billingFailedCount}` : model.billingPendingCount > 0 ? `账单待同步 ${model.billingPendingCount}` : model.kind === "image" ? "图片" : "视频"}</small>{model.kind === "video" && model.providerTokens > 0 && <small>{model.providerTokens.toLocaleString()} 上游 tokens</small>}</span>
         <span>{model.taskCount} 个任务</span>
         <span>{model.successCount} 成功 / {model.failureCount} 失败</span>
         <span>{model.resultCount} 个结果</span>
@@ -186,8 +186,8 @@ function UsageManagement() {
 
   return <section className="usage-admin" aria-label="账号用量统计">
     <header className="usage-admin-header">
-      <div><p className="eyebrow">Account usage</p><h1>账号用量统计</h1><p>按账号查看任务数量、生成结果与 WaveSpeed 实际扣费。</p></div>
-      <button className="secondary-button" type="button" onClick={() => void forceSync()} disabled={syncing || usage?.sync.running}><RefreshCw size={17} className={syncing || usage?.sync.running ? "spin" : ""} />{syncing || usage?.sync.running ? "同步中" : "刷新账单"}</button>
+      <div><p className="eyebrow">Account usage</p><h1>账号用量统计</h1><p>按账号查看任务、生成结果、WaveSpeed 已对账费用和视频模型用量。</p></div>
+      <button className="secondary-button" type="button" onClick={() => void forceSync()} disabled={syncing || usage?.sync.running}><RefreshCw size={17} className={syncing || usage?.sync.running ? "spin" : ""} />{syncing || usage?.sync.running ? "同步中" : "刷新 WaveSpeed 账单"}</button>
     </header>
     {error && <p className="inline-error">{error}</p>}
     {loading && !usage ? <div className="user-loading"><Loader2 className="spin" size={20} />正在加载用量统计</div> : usage ? <>
@@ -202,16 +202,16 @@ function UsageManagement() {
       </section>
       {usage.timeSeries && <section className="usage-trend-panel"><div className="usage-trend-heading"><div><p className="eyebrow">Time trend</p><h2>用量趋势</h2></div><span>{usage.range?.from} 至 {usage.range?.to}</span></div><div className="usage-trend-chart">{usage.timeSeries.map((point) => { const max = Math.max(...usage.timeSeries!.map((item) => item.amountUsd), 0.000001); return <div className="usage-trend-bar" key={point.key} title={`${point.label}：${formatUsageUsd(point.amountUsd)}，${point.taskCount} 个任务，${(point.providerTokens || 0).toLocaleString()} tokens`}><div className="usage-trend-value">{point.amountUsd ? formatUsageUsd(point.amountUsd) : ""}</div><div className="usage-trend-fill" style={{ height: `${Math.max(4, point.amountUsd / max * 100)}%` }} /><small>{point.label}{point.providerTokens > 0 ? ` · ${point.providerTokens.toLocaleString()} tokens` : ""}</small></div>; })}</div></section>}
       <section className="usage-summary-grid">
-        <div><span>累计实际费用</span><strong>{formatUsageUsd(usage.totals.amountUsd)}</strong><small>火山视频：{(usage.totals.providerTokens || 0).toLocaleString()} tokens（费用待对账）</small></div>
+        <div><span>WaveSpeed 已对账费用</span><strong>{formatUsageUsd(usage.totals.amountUsd)}</strong><small>火山视频用量：{(usage.totals.providerTokens || 0).toLocaleString()} tokens（火山账单暂未接入）</small></div>
         <div><span>累计任务</span><strong>{usage.totals.taskCount}</strong><small>{usage.totals.imageTaskCount} 图片 · {usage.totals.videoTaskCount} 视频</small></div>
         <div><span>使用账号</span><strong>{usage.accounts.filter((account) => account.taskCount > 0).length}</strong><small>共 {usage.accounts.length} 个账号</small></div>
         <div><span>待同步账单</span><strong>{usage.pendingSyncCount}</strong><small>{usage.lastSyncedAt ? `上次同步：${formatDate(usage.lastSyncedAt)}` : "尚未同步"}</small></div>
       </section>
       <section className="usage-table-wrap">
-        <div className="usage-table-head"><span>账号</span><span>任务数</span><span>成功 / 失败</span><span>结果数</span><span>实际费用</span></div>
+        <div className="usage-table-head"><span>账号</span><span>任务数</span><span>成功 / 失败</span><span>结果数</span><span>WaveSpeed 费用</span></div>
         <div className="usage-account-list">{usage.accounts.length === 0 ? <div className="user-loading">暂无账号记录</div> : usage.accounts.map((account) => <UsageAccountRow account={account} key={`${account.accountId}:${account.username}`} />)}</div>
       </section>
-      <p className="usage-footnote">统计从 {formatDate(usage.trackingStartedAt)} 开始；费用仅采用 WaveSpeed Billing 返回并按 prediction UUID 匹配的扣费记录。</p>
+      <p className="usage-footnote">统计从 {formatDate(usage.trackingStartedAt)} 开始；金额只采用 WaveSpeed Billing 按 prediction UUID 匹配的扣费记录。火山方舟视频显示上游返回的 token 用量，尚未计入账单金额。</p>
     </> : null}
   </section>;
 }
