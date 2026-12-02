@@ -2042,7 +2042,8 @@ function handleVolcanoVideoCapabilities(req, res) {
   sendJson(res, 200, {
     capabilities: {
       configured: Boolean(String(process.env.CME_SEEDANCE_API_KEY || "").trim()),
-      models: Object.entries(VOLCANO_VIDEO_MODELS).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration, maxImages: model.maxImages, maxVideos: model.maxVideos, maxAudios: model.maxAudios, resolutions: model.resolutions })),
+      models: Object.entries(VOLCANO_VIDEO_MODELS).filter(([, model]) => Boolean(model.apiModelId)).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration, maxImages: model.maxImages, maxVideos: model.maxVideos, maxAudios: model.maxAudios, resolutions: model.resolutions })),
+      unavailableModels: Object.values(VOLCANO_VIDEO_MODELS).filter(model => !model.apiModelId).map(model => model.label),
       ratios: ["adaptive", "16:9", "4:3", "1:1", "3:4", "9:16", "21:9"],
       resolutions: ["480p", "720p", "1080p"],
     },

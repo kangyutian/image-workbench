@@ -49,6 +49,7 @@ export interface VolcanoVideoTask {
 export interface VolcanoVideoCapabilities {
   configured: boolean;
   models: Array<{ id: VolcanoVideoModelId; label: string; minDuration: number; maxDuration: number; maxImages: number; maxVideos: number; maxAudios: number; resolutions: string[] }>;
+  unavailableModels?: string[];
   ratios: string[];
   resolutions: string[];
 }

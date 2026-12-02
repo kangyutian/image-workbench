@@ -47,7 +47,7 @@ function formatImageSize(size: number) {
   return size >= 1024 * 1024 ? `${(size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
 }
 
-const MODEL_IDS: VolcanoVideoModelId[] = ["doubao-seedance-2.0", "doubao-seedance-2.0-fast", "doubao-seedance-2.0-mini", "doubao-seedance-2.5", "doubao-seedance-2.5-flash"];
+const MODEL_IDS: VolcanoVideoModelId[] = ["doubao-seedance-2.0", "doubao-seedance-2.5"];
 const RATIO_LABELS: Record<string, string> = {
   adaptive: "自动适配",
   "16:9": "16:9 横屏",
@@ -362,6 +362,7 @@ export function VolcanoVideoWorkspace() {
         </select></label>
         <label className="volcano-audio-toggle"><input type="checkbox" checked={generateAudio} onChange={(event) => setGenerateAudio(event.target.checked)} /><span><strong>生成音频</strong><small>同步生成对白、音效和配乐</small></span></label>
       </div>
+      {capabilities?.unavailableModels?.length ? <p className="volcano-video-catalog-note" role="status">移动云模型目录当前提供 {capabilities.models.map(item => item.label).join("、")}；暂未提供 {capabilities.unavailableModels.join("、")}。</p> : null}
       <div className="field volcano-prompt-field"><label htmlFor="volcano-prompt">提示词</label><textarea id="volcano-prompt" ref={promptRef} value={prompt} disabled={readingImage} onChange={(event) => {
         const value = event.target.value; const cursor = event.target.selectionStart; setPrompt(value);
         const match = value.slice(0, cursor).match(/@([^\s@]{0,40})$/);
@@ -376,7 +377,7 @@ export function VolcanoVideoWorkspace() {
         </div>}
       </div>
       <section className="volcano-video-image-field" aria-label="参考图片">
-        <div className="volcano-video-image-heading"><div><strong>参考图片（{referenceImages.length + references.filter(item => item.type === "image").length}/{maxImages}）</strong><span>Seedance 2.5 最多 30 张；Flash 最多 10 张；2.0 系列最多 9 张。</span></div>
+        <div className="volcano-video-image-heading"><div><strong>参考图片（{referenceImages.length + references.filter(item => item.type === "image").length}/{maxImages}）</strong><span>Seedance 2.5 最多 30 张；Seedance 2.0 最多 9 张。</span></div>
           <input ref={firstFrameInputRef} type="file" accept="image/*" multiple hidden onChange={(event) => {
             const files = Array.from(event.target.files || []);
             event.currentTarget.value = "";

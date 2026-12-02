@@ -892,6 +892,7 @@ button:disabled { cursor: not-allowed; opacity: 0.62; }
 .volcano-video-heading .icon-button { flex: 0 0 38px; }
 .volcano-video-form { display: grid; gap: 16px; padding: 18px; }
 .volcano-video-settings { align-items: end; display: grid; gap: 12px; grid-template-columns: minmax(160px, 1.3fr) repeat(3, minmax(110px, .8fr)) minmax(150px, 1fr); }
+.volcano-video-catalog-note { color: #627488; font-size: 12px; margin: -4px 0 0; }
 .volcano-video-form .field { display: grid; gap: 7px; min-width: 0; }
 .volcano-video-form .field > span { color: #526273; font-size: 12px; font-weight: 700; }
 .volcano-prompt-field > label { color: #526273; font-size: 12px; font-weight: 700; }

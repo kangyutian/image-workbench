@@ -141,9 +141,12 @@ export async function runVolcanoVideoTask({
       firstResponse = await client.createTask(payload);
     } catch (error) {
       const uncertain = !hasHttpStatus(error);
+      const statusCode = Number(error?.statusCode);
+      const providerCode = String(error?.providerCode || "").trim();
+      const diagnostic = [Number.isInteger(statusCode) && statusCode >= 100 ? `HTTP ${statusCode}` : "", providerCode].filter(Boolean).join(" · ");
       await patch({
         status: "error",
-        error: errorMessage(error, "Seedance task submission failed."),
+        error: `${errorMessage(error, "Seedance task submission failed.")}${diagnostic ? ` (${diagnostic})` : ""}`,
         submissionUncertain: uncertain,
         retryable: !uncertain,
         ...(uncertain ? { warning: AMBIGUOUS_SUBMISSION_WARNING } : { warning: "" }),
