@@ -14,6 +14,11 @@ test("Volcano video uses the Ark API host and versioned Seedance model IDs", () 
   assert.equal(VOLCANO_VIDEO_MODELS["doubao-seedance-2.5"].apiModelId, "doubao-seedance-2-5-260628");
   assert.equal(VOLCANO_VIDEO_MODELS["doubao-seedance-2.5-flash"].apiModelId, "doubao-seedance-2-5-flash-261115");
   assert.ok(Object.values(VOLCANO_VIDEO_MODELS).every((model) => model.apiModelId));
+  assert.equal(VOLCANO_VIDEO_MODELS["doubao-seedance-2.0"].maxImages, 9);
+  assert.equal(VOLCANO_VIDEO_MODELS["doubao-seedance-2.0-fast"].maxImages, 9);
+  assert.equal(VOLCANO_VIDEO_MODELS["doubao-seedance-2.0-mini"].maxImages, 9);
+  assert.equal(VOLCANO_VIDEO_MODELS["doubao-seedance-2.5"].maxImages, 30);
+  assert.equal(VOLCANO_VIDEO_MODELS["doubao-seedance-2.5-flash"].maxImages, 10);
 });
 
 test("Ark client submits, polls, and cancels tasks with Bearer API-key auth", async () => {

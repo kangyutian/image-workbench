@@ -1,10 +1,10 @@
 export const VOLCANO_VIDEO_API_BASE_URL = "https://ark.cn-beijing.volces.com";
 export const VOLCANO_VIDEO_MODELS = Object.freeze({
-  "doubao-seedance-2.0": Object.freeze({ apiModelId: "doubao-seedance-2-0-260128", label: "Seedance 2.0", minDuration: 4, maxDuration: 15, maxImages: 5, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p", "1080p"] }),
-  "doubao-seedance-2.0-fast": Object.freeze({ apiModelId: "doubao-seedance-2-0-fast-260128", label: "Seedance 2.0 Fast", minDuration: 4, maxDuration: 15, maxImages: 5, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
-  "doubao-seedance-2.0-mini": Object.freeze({ apiModelId: "doubao-seedance-2-0-mini-260615", label: "Seedance 2.0 Mini", minDuration: 4, maxDuration: 15, maxImages: 5, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] }),
-  "doubao-seedance-2.5": Object.freeze({ apiModelId: "doubao-seedance-2-5-260628", label: "Seedance 2.5", minDuration: 4, maxDuration: 30, maxImages: 5, maxVideos: 10, maxAudios: 10, resolutions: ["480p", "720p", "1080p"] }),
-  "doubao-seedance-2.5-flash": Object.freeze({ apiModelId: "doubao-seedance-2-5-flash-261115", label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, maxImages: 5, maxVideos: 5, maxAudios: 5, resolutions: ["480p", "720p"] }),
+  "doubao-seedance-2.0": Object.freeze({ apiModelId: "doubao-seedance-2-0-260128", label: "Seedance 2.0", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, maxReferenceVideoDuration: 15, maxTotalReferenceVideoDuration: 15, resolutions: ["480p", "720p", "1080p"] }),
+  "doubao-seedance-2.0-fast": Object.freeze({ apiModelId: "doubao-seedance-2-0-fast-260128", label: "Seedance 2.0 Fast", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, maxReferenceVideoDuration: 15, maxTotalReferenceVideoDuration: 15, resolutions: ["480p", "720p"] }),
+  "doubao-seedance-2.0-mini": Object.freeze({ apiModelId: "doubao-seedance-2-0-mini-260615", label: "Seedance 2.0 Mini", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, maxReferenceVideoDuration: 15, maxTotalReferenceVideoDuration: 15, resolutions: ["480p", "720p"] }),
+  "doubao-seedance-2.5": Object.freeze({ apiModelId: "doubao-seedance-2-5-260628", label: "Seedance 2.5", minDuration: 4, maxDuration: 30, maxImages: 30, maxVideos: 10, maxAudios: 10, maxReferenceVideoDuration: 30, maxTotalReferenceVideoDuration: 30, resolutions: ["480p", "720p", "1080p"] }),
+  "doubao-seedance-2.5-flash": Object.freeze({ apiModelId: "doubao-seedance-2-5-flash-261115", label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, maxImages: 10, maxVideos: 5, maxAudios: 5, maxReferenceVideoDuration: 30, maxTotalReferenceVideoDuration: 30, resolutions: ["480p", "720p"] }),
 });
 
 const RATIOS = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9", "adaptive"]);
@@ -47,7 +47,7 @@ export function normalizeVolcanoVideoInput(input = {}) {
   return defaults;
 }
 
-export function validateVolcanoVideoInput(input = {}) {
+export function validateVolcanoVideoInput(input = {}, referenceVideoDurations = null) {
   const normalized = normalizeVolcanoVideoInput(input);
   const selectedModel = VOLCANO_VIDEO_MODELS[normalized.model];
   const model = selectedModel || VOLCANO_VIDEO_MODELS["doubao-seedance-2.0"];
@@ -65,6 +65,24 @@ export function validateVolcanoVideoInput(input = {}) {
   for (const [type, limit] of [["image", model.maxImages], ["video", model.maxVideos], ["audio", model.maxAudios]]) {
     const stagedCount = type === "image" ? (normalized.referenceImages || []).length + Number(Boolean(normalized.firstFrameImage)) : 0;
     if (references.filter((item) => item.type === type).length + stagedCount > limit) errors.push(`${model.label}最多支持 ${limit} 个${type === "image" ? "图片" : type === "video" ? "视频" : "音频"}参考素材。`);
+  }
+  if (Array.isArray(referenceVideoDurations)) {
+    const videoReferences = references.filter((item) => item.type === "video");
+    if (referenceVideoDurations.length !== videoReferences.length) {
+      errors.push("参考视频时长信息不完整，请重新上传素材。");
+    } else {
+      const knownDurations = referenceVideoDurations.filter((duration) => duration !== null);
+      for (const duration of knownDurations) {
+        if (!Number.isFinite(Number(duration)) || Number(duration) < 2 || Number(duration) > model.maxReferenceVideoDuration) {
+          errors.push(`${model.label}单个参考视频时长须为 2–${model.maxReferenceVideoDuration} 秒。`);
+          break;
+        }
+      }
+      if (knownDurations.every((duration) => Number.isFinite(Number(duration)))
+        && knownDurations.reduce((sum, duration) => sum + Number(duration), 0) > model.maxTotalReferenceVideoDuration) {
+        errors.push(`${model.label}参考视频总时长不能超过 ${model.maxTotalReferenceVideoDuration} 秒。`);
+      }
+    }
   }
   if (references.some((item) => !["image", "video", "audio"].includes(item.type))) errors.push("参考素材类型无效。");
   for (const item of references) {

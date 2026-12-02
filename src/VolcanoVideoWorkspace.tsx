@@ -47,7 +47,34 @@ function formatImageSize(size: number) {
   return size >= 1024 * 1024 ? `${(size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
 }
 
-const MODEL_IDS: VolcanoVideoModelId[] = ["doubao-seedance-2.0", "doubao-seedance-2.5"];
+function referenceVideoDurationError(
+  model: VolcanoVideoModelId,
+  references: VideoReference[],
+  assets: LibraryAsset[],
+  limits?: { label: string; maxReferenceVideoDuration?: number; maxTotalReferenceVideoDuration?: number },
+) {
+  const videoReferences = references.filter((reference) => reference.type === "video");
+  if (!videoReferences.length) return "";
+  const fallbackLimit = model.startsWith("doubao-seedance-2.5") ? 30 : 15;
+  const maxSingle = limits?.maxReferenceVideoDuration || fallbackLimit;
+  const maxTotal = limits?.maxTotalReferenceVideoDuration || fallbackLimit;
+  const durations = videoReferences.map((reference) => {
+    if (!reference.assetId) return null;
+    const asset = assets.find((candidate) => candidate.id === reference.assetId);
+    return asset?.kind === "video" && Number.isFinite(asset.durationSeconds) ? Number(asset.durationSeconds) : undefined;
+  });
+  if (durations.some((duration) => duration === undefined)) return "参考视频时长无法读取，请重新上传该视频素材。";
+  const knownDurations = durations.filter((duration): duration is number => duration !== null);
+  if (knownDurations.some((duration) => duration < 2 || duration > maxSingle)) {
+    return `${limits?.label || "当前模型"}单个参考视频时长须为 2–${maxSingle} 秒。`;
+  }
+  if (knownDurations.reduce((sum, duration) => sum + duration, 0) > maxTotal) {
+    return `${limits?.label || "当前模型"}参考视频总时长不能超过 ${maxTotal} 秒。`;
+  }
+  return "";
+}
+
+const MODEL_IDS: VolcanoVideoModelId[] = ["doubao-seedance-2.0", "doubao-seedance-2.0-fast", "doubao-seedance-2.0-mini", "doubao-seedance-2.5", "doubao-seedance-2.5-flash"];
 const RATIO_LABELS: Record<string, string> = {
   adaptive: "自动适配",
   "16:9": "16:9 横屏",
@@ -100,7 +127,7 @@ export function VolcanoVideoWorkspace() {
   const maxVideos = modelInfo?.maxVideos || 3;
   const durationOptions = Array.from({ length: fallbackMaxDuration - 3 }, (_, index) => index + 4);
 
-  function addAssetReference(asset: LibraryAsset, selection = mention) {
+  function addAssetReference(asset: LibraryAsset, selection = mention, availableAssets = assetChoices) {
     if (asset.kind === "image") {
       const count = referenceImages.length + references.filter(item => item.type === "image").length;
       if (count >= maxImages) throw new Error(`${modelInfo?.label || "当前模型"}最多支持 ${maxImages} 张参考图片。`);
@@ -109,6 +136,10 @@ export function VolcanoVideoWorkspace() {
       if (references.filter(item => item.type === "video").length >= maxVideos) throw new Error(`${modelInfo?.label || "当前模型"}最多支持 ${maxVideos} 个参考视频。`);
     }
     const nextReference: VideoReference = { type: asset.kind, assetId: asset.id, fileName: asset.name };
+    if (asset.kind === "video") {
+      const durationError = referenceVideoDurationError(model, [...references, nextReference], availableAssets, modelInfo);
+      if (durationError) throw new Error(durationError);
+    }
     setReferences(current => [...current, nextReference]);
     if (selection) {
       const index = references.filter(item => item.type === asset.kind).length + (asset.kind === "image" ? referenceImages.length : 0) + 1;
@@ -137,7 +168,7 @@ export function VolcanoVideoWorkspace() {
     try {
       const asset = await uploadVideoReferenceAsset(file);
       setAssetChoices(current => [asset, ...current.filter(item => item.id !== asset.id)]);
-      addAssetReference(asset, null);
+      addAssetReference(asset, null, [asset, ...assetChoices.filter(item => item.id !== asset.id)]);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "参考视频上传失败。"); }
     finally { setReadingImage(false); }
   }
@@ -149,10 +180,13 @@ export function VolcanoVideoWorkspace() {
     const videoCount = assets.filter(asset => asset.kind === "video").length;
     const targetModel = capabilities.models.find(item => item.id === task.input.model);
     if (imageCount > (targetModel?.maxImages || 9) || videoCount > (targetModel?.maxVideos || 3)) throw new Error("所选素材数量超过该任务模型的参考上限。");
+    const nextReferences = assets.map(asset => ({ type: asset.kind, assetId: asset.id, fileName: asset.name }));
+    const durationError = referenceVideoDurationError(task.input.model, nextReferences, assets, targetModel);
+    if (durationError) throw new Error(durationError);
     setModel(task.input.model); setPrompt(task.input.prompt); setRatio(task.input.ratio);
     setResolution(task.input.resolution); setDuration(task.input.duration); setGenerateAudio(task.input.generateAudio);
     setReferenceImages([]);
-    setReferences(assets.map(asset => ({ type: asset.kind, assetId: asset.id, fileName: asset.name })));
+    setReferences(nextReferences);
     setShowCanvas(false);
   }
 
@@ -197,6 +231,8 @@ export function VolcanoVideoWorkspace() {
     if (!targetModel) { setError("样片使用的模型当前不可用，请选择其他样片。"); return; }
     const templateReferences = template.references?.length ? template.references : template.assets.map(asset => ({ type: asset.kind, assetId: asset.id, fileName: asset.name }));
     if (templateReferences.filter(reference => reference.type === "image").length > targetModel.maxImages || templateReferences.filter(reference => reference.type === "video").length > targetModel.maxVideos || templateReferences.filter(reference => reference.type === "audio").length > targetModel.maxAudios) { setError("样片参考素材超过当前模型上限。"); return; }
+    const durationError = referenceVideoDurationError(template.settings.model, templateReferences, [...assetChoices, ...template.assets], targetModel);
+    if (durationError) { setError(durationError); return; }
     setError("");
     setModel(template.settings.model); setPrompt(template.settings.prompt); setRatio(template.settings.ratio);
     setResolution(template.settings.resolution); setDuration(template.settings.duration); setGenerateAudio(template.settings.generateAudio);
@@ -232,6 +268,8 @@ export function VolcanoVideoWorkspace() {
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!capabilities?.configured || submitting) return;
+    const durationError = referenceVideoDurationError(model, references, assetChoices, modelInfo);
+    if (durationError) { setError(durationError); return; }
     setSubmitting(true);
     setError("");
     try {
@@ -261,6 +299,8 @@ export function VolcanoVideoWorkspace() {
   function addDraft() {
     if (!prompt.trim() && !references.length && !referenceImages.length) { setError("请先填写提示词或添加参考素材，再加入批量任务。"); return; }
     if (drafts.length >= 10) { setError("批量任务最多添加 10 条。"); return; }
+    const durationError = referenceVideoDurationError(model, references, assetChoices, modelInfo);
+    if (durationError) { setError(durationError); return; }
     setDrafts(current => [...current, { id: crypto.randomUUID(), model, prompt, ratio, resolution, duration, generateAudio, referenceImages: [...referenceImages], references: [...references] }]);
     setPrompt(""); setReferenceImages([]); setReferences([]); setError("");
   }
@@ -278,6 +318,11 @@ export function VolcanoVideoWorkspace() {
     setSubmitting(true); setError("");
     try {
       for (const draft of drafts.filter(item => !item.uncertain)) {
+        const durationError = referenceVideoDurationError(draft.model, draft.references, assetChoices, capabilities?.models.find(item => item.id === draft.model));
+        if (durationError) {
+          setDrafts(current => current.map(item => item.id === draft.id ? { ...item, error: durationError } : item));
+          continue;
+        }
         let staged: VolcanoVideoStagedImage[];
         try { staged = await Promise.all(draft.referenceImages.map(stageVolcanoVideoImage)); }
         catch (cause) {
@@ -349,7 +394,7 @@ export function VolcanoVideoWorkspace() {
           setModel(next);
           if (nextModel && !nextModel.resolutions.includes(resolution)) setResolution("720p");
         }}>
-        {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.replace("doubao-", "").replace(/-/g, " "), minDuration: 4, maxDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxImages: id.endsWith("2.5") ? 30 : id.endsWith("flash") ? 10 : 9, maxVideos: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, maxAudios: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, resolutions: id.endsWith("mini") || id.endsWith("flash") || id.endsWith("fast") ? ["480p", "720p"] : ["480p", "720p", "1080p"] }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+        {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.replace("doubao-", "").replace(/-/g, " "), minDuration: 4, maxDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxImages: id === "doubao-seedance-2.5" ? 30 : id === "doubao-seedance-2.5-flash" ? 10 : 9, maxVideos: id === "doubao-seedance-2.5" ? 10 : id === "doubao-seedance-2.5-flash" ? 5 : 3, maxAudios: id === "doubao-seedance-2.5" ? 10 : id === "doubao-seedance-2.5-flash" ? 5 : 3, maxReferenceVideoDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxTotalReferenceVideoDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, resolutions: id.endsWith("mini") || id.endsWith("flash") || id.endsWith("fast") ? ["480p", "720p"] : ["480p", "720p", "1080p"] }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>
         <label className="field"><span>比例</span><select value={ratio} onChange={(event) => setRatio(event.target.value)}>
           {(capabilities?.ratios || Object.keys(RATIO_LABELS)).map((value) => <option key={value} value={value}>{RATIO_LABELS[value] || value}</option>)}
@@ -377,7 +422,7 @@ export function VolcanoVideoWorkspace() {
         </div>}
       </div>
       <section className="volcano-video-image-field" aria-label="参考图片">
-        <div className="volcano-video-image-heading"><div><strong>参考图片（{referenceImages.length + references.filter(item => item.type === "image").length}/{maxImages}）</strong><span>Seedance 2.5 最多 30 张；Seedance 2.0 最多 9 张。</span></div>
+        <div className="volcano-video-image-heading"><div><strong>参考图片（{referenceImages.length + references.filter(item => item.type === "image").length}/{maxImages}）</strong><span>Seedance 2.5 最多 30 张；2.5 Flash 最多 10 张；Seedance 2.0 系列最多 9 张。</span></div>
           <input ref={firstFrameInputRef} type="file" accept="image/*" multiple hidden onChange={(event) => {
             const files = Array.from(event.target.files || []);
             event.currentTarget.value = "";
@@ -397,7 +442,7 @@ export function VolcanoVideoWorkspace() {
         <p className="volcano-video-image-help">单张小于 30MB，合计不超过 40MB。</p>
       </section>
       <section className="volcano-video-image-field" aria-label="参考视频">
-        <div className="volcano-video-image-heading"><div><strong>参考视频（{references.filter(item => item.type === "video").length}/{maxVideos}）</strong><span>上传 MP4 或 MOV，用于参考动作、风格或镜头节奏；单个文件不超过 200 MB。</span></div>
+        <div className="volcano-video-image-heading"><div><strong>参考视频（{references.filter(item => item.type === "video").length}/{maxVideos}）</strong><span>上传 MP4 或 MOV，用于参考动作、风格或镜头节奏；单个文件不超过 200 MB，单条及总时长受所选模型限制。</span></div>
           <input ref={videoReferenceInputRef} type="file" accept="video/mp4,video/quicktime,.mp4,.mov" hidden onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void uploadVideoReference(file); }} />
           <button className="secondary" type="button" disabled={readingImage || submitting || references.filter(item => item.type === "video").length >= maxVideos} onClick={() => videoReferenceInputRef.current?.click()}><Video size={16} />上传视频</button>
         </div>

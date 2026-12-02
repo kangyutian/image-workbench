@@ -2041,7 +2041,7 @@ function handleVolcanoVideoCapabilities(req, res) {
   sendJson(res, 200, {
     capabilities: {
       configured: Boolean(String(process.env.ARK_API_KEY || "").trim()),
-      models: Object.entries(VOLCANO_VIDEO_MODELS).filter(([, model]) => Boolean(model.apiModelId)).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration, maxImages: model.maxImages, maxVideos: model.maxVideos, maxAudios: model.maxAudios, resolutions: model.resolutions })),
+      models: Object.entries(VOLCANO_VIDEO_MODELS).filter(([, model]) => Boolean(model.apiModelId)).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration, maxImages: model.maxImages, maxVideos: model.maxVideos, maxAudios: model.maxAudios, maxReferenceVideoDuration: model.maxReferenceVideoDuration, maxTotalReferenceVideoDuration: model.maxTotalReferenceVideoDuration, resolutions: model.resolutions })),
       unavailableModels: Object.values(VOLCANO_VIDEO_MODELS).filter(model => !model.apiModelId).map(model => model.label),
       ratios: ["adaptive", "16:9", "4:3", "1:1", "3:4", "9:16", "21:9"],
       resolutions: ["480p", "720p", "1080p"],
@@ -2106,10 +2106,12 @@ async function handleVolcanoVideoTaskCreate(req, res) {
     const body = await readJsonBody(req);
     const normalized = normalizeVolcanoVideoInput(body);
     if (normalized.referenceImages?.some(image => image.stagedPath)) throw Object.assign(new Error("请重新上传参考图片。"), { statusCode: 400 });
-    const errors = validateVolcanoVideoInput(body);
-    if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
+    const referenceVideoDurations = [];
     for (const reference of normalized.references || []) {
-      if (!reference.assetId) continue;
+      if (!reference.assetId) {
+        if (reference.type === "video") referenceVideoDurations.push(null);
+        continue;
+      }
       const asset = assetLibrary.get(reference.assetId, owner);
       if (!asset || (reference.type === "image" && asset.kind !== "image") || (reference.type === "video" && asset.kind !== "video")) {
         throw Object.assign(new Error("参考素材不存在或无权访问，请重新选择。"), { statusCode: 400 });
@@ -2117,7 +2119,10 @@ async function handleVolcanoVideoTaskCreate(req, res) {
       if (reference.type === "video" && !["video/mp4", "video/quicktime"].includes(asset.mimeType)) {
         throw Object.assign(new Error("视频参考仅支持 MP4 或 MOV 文件。"), { statusCode: 400 });
       }
+      if (reference.type === "video") referenceVideoDurations.push(asset.durationSeconds);
     }
+    const errors = validateVolcanoVideoInput(body, referenceVideoDurations);
+    if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
     const idempotencyKey = String(body?.idempotencyKey || "").trim();
     if (!/^[A-Za-z0-9_-]{16,80}$/.test(idempotencyKey)) throw Object.assign(new Error("提交编号无效，请刷新后重试。"), { statusCode: 400 });
     const fingerprint = volcanoVideoFingerprint(normalized);

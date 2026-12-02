@@ -9,11 +9,30 @@ test('reference images retain ordering and reference role', () => {
   const result = volcanoVideoPayloadFor(input, '', '', ['data:image/png;base64,YWJj','data:image/png;base64,ZGVm']);
   assert.deepEqual(result.content.slice(1).map(x=>[x.role,x.image_url.url]), [['reference_image','data:image/png;base64,YWJj'],['reference_image','data:image/png;base64,ZGVm']]);
 });
-test('reject over five images and mixed image modes', () => {
-  assert.ok(validateVolcanoVideoInput({...base,referenceImages:Array.from({length:6},(_,i)=>image(i))}).length);
+test('enforces model-specific image limits and mixed image modes', () => {
+  assert.deepEqual(validateVolcanoVideoInput({...base,referenceImages:Array.from({length:9},(_,i)=>image(i))}), []);
+  assert.ok(validateVolcanoVideoInput({...base,referenceImages:Array.from({length:10},(_,i)=>image(i))}).length);
+  assert.deepEqual(validateVolcanoVideoInput({...base,model:'doubao-seedance-2.5',referenceImages:Array.from({length:30},(_,i)=>image(i))}), []);
+  assert.ok(validateVolcanoVideoInput({...base,model:'doubao-seedance-2.5',referenceImages:Array.from({length:31},(_,i)=>image(i))}).length);
+  assert.deepEqual(validateVolcanoVideoInput({...base,model:'doubao-seedance-2.5-flash',referenceImages:Array.from({length:10},(_,i)=>image(i))}), []);
+  assert.ok(validateVolcanoVideoInput({...base,model:'doubao-seedance-2.5-flash',referenceImages:Array.from({length:11},(_,i)=>image(i))}).length);
   assert.ok(validateVolcanoVideoInput({...base,firstFrameImage:image(0),referenceImages:[image(1)]}).length);
 });
 test('reject missing data and oversized total', () => {
   assert.throws(()=>volcanoVideoPayloadFor({...base,referenceImages:[image(1)]}));
   assert.ok(validateVolcanoVideoInput({...base,referenceImages:[{...image(1),size:25*1024*1024},{...image(2),size:20*1024*1024}]}).length);
+});
+
+test('rejects reference videos outside model duration and aggregate limits', () => {
+  const video = { type: 'video', assetId: 'a'.repeat(32) };
+  const twoFive = { ...base, model: 'doubao-seedance-2.5', references: [video] };
+  const twoZero = { ...base, references: [video] };
+  assert.deepEqual(validateVolcanoVideoInput(twoFive, [30]), []);
+  assert.ok(validateVolcanoVideoInput(twoFive, [30.1]).some((error) => error.includes('单个参考视频')));
+  assert.ok(validateVolcanoVideoInput({ ...twoFive, references: [video, video] }, [20, 10.1]).some((error) => error.includes('参考视频总时长')));
+  assert.deepEqual(validateVolcanoVideoInput(twoZero, [15]), []);
+  assert.ok(validateVolcanoVideoInput(twoZero, [15.1]).some((error) => error.includes('单个参考视频')));
+  assert.ok(validateVolcanoVideoInput({ ...twoZero, references: [video, video] }, [8, 7.1]).some((error) => error.includes('参考视频总时长')));
+  const externalVideo = { type: 'video', url: 'https://assets.example/video.mp4' };
+  assert.ok(validateVolcanoVideoInput({ ...twoZero, references: [video, video, externalVideo] }, [8, 8, null]).some((error) => error.includes('参考视频总时长')));
 });

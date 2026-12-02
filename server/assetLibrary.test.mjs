@@ -26,7 +26,8 @@ test("personal assets are private until shared and can only be changed by owner 
 
 test("validates type and size and does not silently discard corrupt library data", () => {
   assert.throws(() => validateAssetMetadata({ name: "x", mimeType: "text/html", size: 1 }), /格式/);
-  assert.throws(() => validateAssetMetadata({ name: "x", mimeType: "video/mp4", size: 101 * 1024 * 1024 }), /大小/);
+  assert.equal(validateAssetMetadata({ name: "x", mimeType: "video/mp4", size: 200 * 1024 * 1024 }).size, 200 * 1024 * 1024);
+  assert.throws(() => validateAssetMetadata({ name: "x", mimeType: "video/mp4", size: 200 * 1024 * 1024 + 1 }), /大小/);
   const dir = mkdtempSync(join(tmpdir(), "asset-library-invalid-"));
   try {
     const file = join(dir, "assets.json");
