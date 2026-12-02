@@ -4,7 +4,7 @@ import App from "./App";
 import { createUser, deleteUser, getCurrentUser, getUsageSummary, listUsers, setUserModules, signIn, signOut, syncUsage, type UsageAccountSummary, type UsageSummary, type WorkbenchModule, type WorkbenchRole, type WorkbenchUser } from "./authApi";
 
 const MODULE_OPTIONS: Array<{ id: WorkbenchModule; label: string }> = [
-  { id: "image", label: "图片创作" }, { id: "video", label: "视频创作" }, { id: "official-video", label: "Seedance 视频" },
+  { id: "image", label: "图片创作" }, { id: "video", label: "视频创作" }, { id: "official-video", label: "火山官方视频" },
   { id: "cutout", label: "产品抠图" }, { id: "print", label: "印花提取" }, { id: "suite", label: "商品套图" },
   { id: "remix", label: "视频再生" }, { id: "assets", label: "素材库" },
 ];

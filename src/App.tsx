@@ -1381,7 +1381,7 @@ function App({ user }: { user: WorkbenchUser }) {
     ? tasks.filter((task) => task.preset === "print-extraction")
     : tasks.filter((task) => task.preset !== "print-extraction");
 
-  const creationTitle = creationKind === "image" ? "图片创作" : creationKind === "video" ? "视频创作" : creationKind === "official-video" ? "Seedance 视频" : creationKind === "print" ? "印花提取" : creationKind === "suite" ? "商品套图" : creationKind === "remix" ? "视频再生" : "产品抠图";
+  const creationTitle = creationKind === "image" ? "图片创作" : creationKind === "video" ? "视频创作" : creationKind === "official-video" ? "火山官方视频" : creationKind === "print" ? "印花提取" : creationKind === "suite" ? "商品套图" : creationKind === "remix" ? "视频再生" : "产品抠图";
 
   return (
     <main className={`app-shell creation-${creationKind}`}>
@@ -1390,7 +1390,7 @@ function App({ user }: { user: WorkbenchUser }) {
         <nav className="workbench-nav" aria-label="创作类型">
           {availableModules.includes("image") && <button className={creationKind === "image" ? "active" : ""} aria-pressed={creationKind === "image"} onClick={() => setCreationKind("image")} type="button">图片创作</button>}
           {availableModules.includes("video") && <button className={creationKind === "video" ? "active" : ""} aria-pressed={creationKind === "video"} onClick={() => setCreationKind("video")} type="button">视频创作</button>}
-          {availableModules.includes("official-video") && <button className={creationKind === "official-video" ? "active" : ""} aria-pressed={creationKind === "official-video"} onClick={() => setCreationKind("official-video")} type="button">Seedance 视频</button>}
+          {availableModules.includes("official-video") && <button className={creationKind === "official-video" ? "active" : ""} aria-pressed={creationKind === "official-video"} onClick={() => setCreationKind("official-video")} type="button">火山官方视频</button>}
           {availableModules.includes("cutout") && <button className={creationKind === "cutout" ? "active" : ""} aria-pressed={creationKind === "cutout"} onClick={() => setCreationKind("cutout")} type="button">产品抠图</button>}
           {availableModules.includes("print") && <button className={creationKind === "print" ? "active" : ""} aria-pressed={creationKind === "print"} onClick={() => setCreationKind("print")} type="button">印花提取</button>}
           {availableModules.includes("suite") && <button className={creationKind === "suite" ? "active" : ""} aria-pressed={creationKind === "suite"} onClick={() => setCreationKind("suite")} type="button">商品套图</button>}

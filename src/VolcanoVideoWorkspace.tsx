@@ -47,7 +47,7 @@ function formatImageSize(size: number) {
   return size >= 1024 * 1024 ? `${(size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
 }
 
-const MODEL_IDS: VolcanoVideoModelId[] = ["doubao-seedance-2.0", "doubao-seedance-2.0-fast", "doubao-seedance-2.0-mini", "doubao-seedance-2.5", "doubao-seedance-2.5-flash"];
+const MODEL_IDS: VolcanoVideoModelId[] = ["doubao-seedance-2.0", "doubao-seedance-2.5"];
 const RATIO_LABELS: Record<string, string> = {
   adaptive: "自动适配",
   "16:9": "16:9 横屏",
@@ -172,7 +172,7 @@ export function VolcanoVideoWorkspace() {
         setHasLoadedTasks(true);
       })
       .catch((cause) => {
-        if (live) setError(cause instanceof Error ? cause.message : "无法载入 Seedance 视频任务。");
+        if (live) setError(cause instanceof Error ? cause.message : "无法载入火山官方视频任务。");
       })
       .finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
@@ -232,7 +232,6 @@ export function VolcanoVideoWorkspace() {
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!capabilities?.configured || submitting) return;
-    if (!prompt.trim()) { setError("请先填写提示词，再提交视频任务。"); return; }
     setSubmitting(true);
     setError("");
     try {
@@ -260,7 +259,7 @@ export function VolcanoVideoWorkspace() {
   }
 
   function addDraft() {
-    if (!prompt.trim()) { setError("请先填写提示词，再加入批量任务。"); return; }
+    if (!prompt.trim() && !references.length && !referenceImages.length) { setError("请先填写提示词或添加参考素材，再加入批量任务。"); return; }
     if (drafts.length >= 10) { setError("批量任务最多添加 10 条。"); return; }
     setDrafts(current => [...current, { id: crypto.randomUUID(), model, prompt, ratio, resolution, duration, generateAudio, referenceImages: [...referenceImages], references: [...references] }]);
     setPrompt(""); setReferenceImages([]); setReferences([]); setError("");
@@ -328,7 +327,7 @@ export function VolcanoVideoWorkspace() {
 
   return <section className="volcano-video-workspace">
     <header className="volcano-video-heading">
-      <div><p className="eyebrow">SEEDANCE 2.0 / 2.5</p><h1>Seedance 视频</h1><p>输入提示词，上传多种参考素材，支持批量生成与样片复用。</p></div>
+      <div><p className="eyebrow">SEEDANCE 2.0 / 2.5</p><h1>火山官方视频</h1><p>输入提示词，上传多种参考素材，支持批量生成与样片复用。</p></div>
       <button className="icon-button" type="button" title="刷新任务" aria-label="刷新任务" onClick={() => void refreshTasks().catch((cause) => setError(cause instanceof Error ? cause.message : "刷新失败。"))}>
         <RefreshCw size={17} />
       </button>
@@ -350,7 +349,7 @@ export function VolcanoVideoWorkspace() {
           setModel(next);
           if (nextModel && !nextModel.resolutions.includes(resolution)) setResolution("720p");
         }}>
-        {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.replace("doubao-", "").replace(/-/g, " "), minDuration: 4, maxDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxImages: id.endsWith("2.5") ? 30 : id.endsWith("flash") ? 10 : 9, maxVideos: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, maxAudios: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, resolutions: ["480p", "720p", "1080p"] }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+        {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.replace("doubao-", "").replace(/-/g, " "), minDuration: 4, maxDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxImages: id.endsWith("2.5") ? 30 : id.endsWith("flash") ? 10 : 9, maxVideos: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, maxAudios: id.endsWith("2.5") ? 10 : id.endsWith("flash") ? 5 : 3, resolutions: id.endsWith("mini") || id.endsWith("flash") || id.endsWith("fast") ? ["480p", "720p"] : ["480p", "720p", "1080p"] }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>
         <label className="field"><span>比例</span><select value={ratio} onChange={(event) => setRatio(event.target.value)}>
           {(capabilities?.ratios || Object.keys(RATIO_LABELS)).map((value) => <option key={value} value={value}>{RATIO_LABELS[value] || value}</option>)}
@@ -363,14 +362,14 @@ export function VolcanoVideoWorkspace() {
         </select></label>
         <label className="volcano-audio-toggle"><input type="checkbox" checked={generateAudio} onChange={(event) => setGenerateAudio(event.target.checked)} /><span><strong>生成音频</strong><small>同步生成对白、音效和配乐</small></span></label>
       </div>
-      {capabilities?.unavailableModels?.length ? <p className="volcano-video-catalog-note" role="status">WaveSpeed 当前提供 {capabilities.models.map(item => item.label).join("、")}；暂未提供 {capabilities.unavailableModels.join("、")}。</p> : null}
-      <div className="field volcano-prompt-field"><label htmlFor="volcano-prompt">提示词（必填）</label><textarea id="volcano-prompt" ref={promptRef} value={prompt} disabled={readingImage} onChange={(event) => {
+      {capabilities?.unavailableModels?.length ? <p className="volcano-video-catalog-note" role="status">移动云模型目录当前提供 {capabilities.models.map(item => item.label).join("、")}；暂未提供 {capabilities.unavailableModels.join("、")}。</p> : null}
+      <div className="field volcano-prompt-field"><label htmlFor="volcano-prompt">提示词</label><textarea id="volcano-prompt" ref={promptRef} value={prompt} disabled={readingImage} onChange={(event) => {
         const value = event.target.value; const cursor = event.target.selectionStart; setPrompt(value);
         const match = value.slice(0, cursor).match(/@([^\s@]{0,40})$/);
         if (!match || submitting) { setMention(null); return; }
         setMention({ start: cursor - match[0].length, end: cursor, query: match[1] });
         void listVideoReferences().then(items => setAssetChoices(items.filter(item => item.kind === "image" || item.kind === "video"))).catch(() => setAssetChoices([]));
-      }} maxLength={2000} rows={5} placeholder="必填：描述主体、镜头运动、节奏与氛围；输入 @ 引用已上传的图片或视频" />
+      }} maxLength={2000} rows={5} placeholder="描述主体、镜头运动、节奏与氛围；输入 @ 引用已上传的图片或视频" />
         {mention && <div className="volcano-mention-list" role="listbox" aria-label="选择图片或视频素材">
           {assetChoices.filter(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())).slice(0, 10).map(asset => <button type="button" role="option" aria-selected="false" key={asset.id} disabled={readingImage || submitting} onClick={() => void selectMention(asset)}>{asset.name} · {asset.kind === "image" ? "图片" : "视频"} · {asset.shared ? "共享" : "个人"}</button>)}
           {!assetChoices.some(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())) && <span>没有匹配的图片或视频素材；请先上传或检查素材库权限。</span>}
