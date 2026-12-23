@@ -123,3 +123,9 @@ export function createVolcanoBindings({ read, write, keys, busy, verify = verify
     volcanoAccountKeyProvider: user.volcanoAccountKey ? channel(user) : undefined,
   })) };
 }
+
+export function blocksBindingChange(task) {
+  if (["queued","running","cancel_requested"].includes(task.status)) return true;
+  return task.status === "error" && task.volcanoCredential?.id === "account" &&
+    Boolean(task.resumeAvailable || (task.submissionUncertain && !task.reviewClosedAt));
+}

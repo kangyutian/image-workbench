@@ -82,8 +82,13 @@ export async function runVideoSubmission(
   action: SubmissionAction,
   checkpoint: (next: VideoDraft) => Promise<boolean>,
   active: () => boolean = () => true,
+  account?: string,
 ): Promise<VolcanoVideoTask | null> {
   if (!active()) return null;
+  const conflict = async () => {
+    await checkpoint({ ...draft, id:crypto.randomUUID(), staged:[], pending:undefined, error:"另一页面已用此编号提交不同内容。已保留本页草稿，请核对任务记录后再决定是否提交。" });
+    return null;
+  };
   let reason = "";
   if (action === "check") {
     if (!draft.pending) return null;
@@ -95,7 +100,7 @@ export async function runVideoSubmission(
       try {
         const dataUrl = await readImage(file);
         if (!active()) return null;
-        const media = await stageVolcanoVideoImage({ dataUrl, fileName: file.name, mimeType: file.type, size: file.size });
+        const media = await stageVolcanoVideoImage({ dataUrl, fileName: file.name, mimeType: file.type, size: file.size }, account);
         draft = { ...draft, staged: [...draft.staged, media], error: undefined };
       } catch (cause) {
         await checkpoint({ ...draft, error: `图片暂存失败，尚未提交任务。${diagnostic(cause)}` });
@@ -111,9 +116,14 @@ export async function runVideoSubmission(
     try {
       return await createVolcanoVideoTask({
         model, prompt, ratio, resolution, duration, generateAudio, referenceImages: staged, references,
-      }, frozen.id);
+      }, frozen.id, account);
     } catch (cause) {
       if (!active()) return null;
+      if (cause instanceof VolcanoVideoRequestError && cause.status === 409 && /提交编号/.test(cause.message)) return conflict();
+      if (cause instanceof VolcanoVideoRequestError && cause.status === 412 && action === "replay") {
+        await checkpoint({ ...frozen, error:cause.message });
+        return null;
+      }
       if (cause instanceof VolcanoVideoRequestError && cause.status >= 400 && cause.status < 500
         && ![408, 409].includes(cause.status)) {
         const expired = cause.status === 400 && /暂存图片|重新上传参考图片/.test(cause.message);
@@ -129,10 +139,15 @@ export async function runVideoSubmission(
   }
 
   try {
-    const task = await lookupVolcanoVideoSubmission(draft.id);
+    const { model, prompt, ratio, resolution, duration, generateAudio, staged, references } = draft;
+    const data = JSON.stringify({ model, prompt, ratio, resolution, duration, generateAudio, referenceImages: staged, references, idempotencyKey:draft.id });
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(data));
+    const digest = Array.from(new Uint8Array(hash), byte=>byte.toString(16).padStart(2,"0")).join("");
+    const task = await lookupVolcanoVideoSubmission(draft.id, account, digest);
     if (task) return task;
     await checkpoint({ ...draft, pending: "absent", error: `${reason}暂未查到此编号，可再次核对或按原编号重发。` });
   } catch (cause) {
+    if (cause instanceof VolcanoVideoRequestError && cause.status === 409 && /提交编号/.test(cause.message)) return conflict();
     await checkpoint({ ...draft, pending: "unknown", error: `${reason}核对失败，${diagnostic(cause)}请稍后再次核对。` });
   }
   return null;

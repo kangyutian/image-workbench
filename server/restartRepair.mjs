@@ -2,7 +2,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { pruneVideoCanvasExports } from "./videoCanvasExport.mjs";
 
-export function recoverSuites(tasks, suites, enqueue) {
+export function recoverSuites(tasks, suites, enqueue, patchChild = tasks.patch.bind(tasks)) {
   const interrupted = "套图生成中断，请先核对已有结果，再重试未完成的画面。";
   const active = tasks.list().filter(t=>t.suiteId && ["queued","running"].includes(t.status));
   const bySuite = new Map();
@@ -26,12 +26,16 @@ export function recoverSuites(tasks, suites, enqueue) {
       });
     }
     for (const task of group) {
-      if (task === resume) enqueue(task);
+      if (task.kind !== "suite") patchChild(task.id,{status:"error",error});
+      else if (task === resume) enqueue(task);
       else if (task.kind==="suite" && suite.status==="done") tasks.patch(task.id,{status:"done",error:""});
       else tasks.patch(task.id,{status:"error",error:resume ? "已合并重复排队任务。" : error});
     }
   }
-  for (const group of bySuite.values()) for (const task of group) tasks.patch(task.id,{status:"error",error:"原套图已删除。"});
+  for (const group of bySuite.values()) for (const task of group) {
+    const patch = task.kind === "suite" ? tasks.patch.bind(tasks) : patchChild;
+    patch(task.id,{status:"error",error:"原套图已删除。"});
+  }
 }
 
 const lifetime = 30*86400000;

@@ -33,6 +33,18 @@ export function VolcanoAccountKeyAction({ user, users, refresh }: {
     setEditing(false);
   }
 
+  async function acknowledge(id:string) {
+    if (saving || !window.confirm("请先核对上游记录与账单。确认该任务已人工核对并结束自动恢复？此操作不会重新提交或修改费用。")) return;
+    setSaving(true);
+    try {
+      const response = await fetch("/admin/users/"+encodeURIComponent(user.accountId)+"/volcano-submissions/"+encodeURIComponent(id)+"/review",{method:"POST"});
+      if (!response.ok) throw new Error((await response.json()).message);
+      close();
+      await refresh();
+    } catch { setError("核对状态保存失败，请刷新后重试。"); }
+    finally { setSaving(false); }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving) return;
@@ -72,6 +84,13 @@ export function VolcanoAccountKeyAction({ user, users, refresh }: {
         <header><div><h2 id={titleId}>火山视频 Key · {user.username}</h2>
           <p>{configured ? label(user) + " · 已绑定 " + names(user.volcanoBindingId!) : "该账号尚未绑定 Key"}</p>
         </div><button type="button" className="icon-button" aria-label="关闭" disabled={saving} onClick={close}><X size={18} /></button></header>
+        {!!user.volcanoPendingChecks?.length && <details>
+          <summary>待人工核对的提交（{user.volcanoPendingChecks.length}）</summary>
+          {user.volcanoPendingChecks.map(task=><p key={task.id}>
+            {new Date(task.createdAt).toLocaleString("zh-CN")} · {task.id}{" "}
+            <button type="button" className="secondary" disabled={saving} onClick={()=>void acknowledge(task.id)}>标记已核对</button>
+          </p>)}
+        </details>}
         <label className="field"><span>操作</span>
           <select disabled={saving} value={mode} onChange={e => { setMode(e.target.value as Mode); setApiKey(""); setError(""); }}>
             {configured && <option value="verify">验证当前 Key</option>}

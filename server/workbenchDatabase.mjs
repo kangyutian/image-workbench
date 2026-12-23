@@ -5,7 +5,7 @@ import { dirname } from "node:path";
 // Single writer service. Only read JSON while importing a collection for the
 // first time. The marker distinguishes a clean install from a lost database.
 export class WorkbenchDatabase {
-  constructor(file) {
+  constructor(file, { atomicStartup = false } = {}) {
     mkdirSync(dirname(file), { recursive:true, mode:0o700 });
     const marker = file + ".ready";
     if (existsSync(marker) && !existsSync(file)) throw new Error("工作台数据库丢失，请先从备份恢复。");
@@ -24,11 +24,25 @@ export class WorkbenchDatabase {
         );
         CREATE INDEX IF NOT EXISTS account_records ON records(collection,owner);
         PRAGMA user_version=1;`);
-      if (!existsSync(marker)) writeFileSync(marker,"v1\n",{flag:"wx",mode:0o600});
+      this.marker = marker;
+      if (atomicStartup) {
+        db.exec("BEGIN IMMEDIATE");
+        this.writing = true;
+        this.starting = true;
+      } else this.finishStartup();
     } catch (error) {
       db.close();
       throw error;
     }
+  }
+
+  finishStartup() {
+    if (this.starting) {
+      this.db.exec("COMMIT");
+      this.writing = false;
+      this.starting = false;
+    }
+    if (!existsSync(this.marker)) writeFileSync(this.marker,"v1\n",{flag:"wx",mode:0o600});
   }
 
   transaction(action) {
@@ -78,5 +92,5 @@ export class WorkbenchDatabase {
     };
   }
 
-  close() { this.db.close(); }
+  close() { if (this.starting) this.db.exec("ROLLBACK"); this.db.close(); }
 }

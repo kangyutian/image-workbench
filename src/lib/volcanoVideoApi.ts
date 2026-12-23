@@ -42,6 +42,7 @@ export interface VolcanoVideoTask {
   providerUsage?: { completion_tokens?: number; total_tokens?: number; tool_usage?: { web_search?: number } };
   warning?: string;
   submissionUncertain?: boolean;
+  reviewClosedAt?: string;
   missingReferences?: boolean;
   resumeAvailable?: boolean;
   retryable?: boolean;
@@ -70,6 +71,10 @@ export class VolcanoVideoRequestError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
+}
+
+function scopeHeaders(account?: string): Record<string,string> {
+  return account ? { "X-Workbench-Account": account } : {};
 }
 
 async function request(path: string, init?: RequestInit) {
@@ -107,10 +112,10 @@ export async function deleteVideoTemplate(id: string): Promise<void> {
   await request(`/workbench/volcano-video/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function stageVolcanoVideoImage(media: VolcanoVideoImageUpload): Promise<VolcanoVideoStagedImage> {
+export async function stageVolcanoVideoImage(media: VolcanoVideoImageUpload, account?: string): Promise<VolcanoVideoStagedImage> {
   const body = await request("/workbench/stage-image", {
     method: "POST",
-    signal: AbortSignal.timeout(120_000),
+    headers: scopeHeaders(account), signal: AbortSignal.timeout(120_000),
     body: JSON.stringify({ media, module: "official-video" }),
   });
   if (!body?.media?.stagedUploadId) throw new Error("图片暂存未返回上传凭证，请重新上传。");
@@ -125,17 +130,18 @@ function submittedTask(body: { task?: VolcanoVideoTask }): VolcanoVideoTask {
   return task;
 }
 
-export async function createVolcanoVideoTask(input: VolcanoVideoInput, idempotencyKey: string): Promise<VolcanoVideoTask> {
+export async function createVolcanoVideoTask(input: VolcanoVideoInput, idempotencyKey: string, account?: string): Promise<VolcanoVideoTask> {
   return submittedTask(await request("/workbench/volcano-video/tasks", {
     method: "POST",
-    signal: AbortSignal.timeout(30_000),
+    headers: scopeHeaders(account), signal: AbortSignal.timeout(30_000),
     body: JSON.stringify({ ...input, idempotencyKey }),
   }));
 }
 
-export async function lookupVolcanoVideoSubmission(idempotencyKey: string): Promise<VolcanoVideoTask | null> {
+export async function lookupVolcanoVideoSubmission(idempotencyKey: string, account?: string, digest?: string): Promise<VolcanoVideoTask | null> {
   try {
     return submittedTask(await request(`/workbench/volcano-video/submissions/${encodeURIComponent(idempotencyKey)}`, {
+      headers: { ...scopeHeaders(account), ...(digest ? { "X-Workbench-Content": digest } : {}) },
       cache: "no-store", signal: AbortSignal.timeout(15_000),
     }));
   } catch (cause) {
@@ -151,8 +157,8 @@ export async function reconcileVolcanoVideoTask(id: string): Promise<{ task: Vol
   return { task: submittedTask(body), message: body.message || "已核对上游状态。" };
 }
 
-export async function retryVolcanoVideoTask(id: string): Promise<VolcanoVideoTask> {
-  return (await request(`/workbench/volcano-video/tasks/${encodeURIComponent(id)}/retry`, { method: "POST" })).task;
+export async function retryVolcanoVideoTask(id: string, account?: string): Promise<VolcanoVideoTask> {
+  return (await request(`/workbench/volcano-video/tasks/${encodeURIComponent(id)}/retry`, { method: "POST", headers: scopeHeaders(account) })).task;
 }
 
 export async function cancelVolcanoVideoTask(id: string): Promise<VolcanoVideoTask> {

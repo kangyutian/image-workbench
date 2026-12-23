@@ -79,3 +79,12 @@ test("verification reads only a single page, rejects non-list or denied without 
     await assert.rejects(verifyVideoKey(input.apiKey, provider, async () => Response.json({})));
   }
 });
+
+test("pending confirmations prevent key rotation until reviewed, cancellations do not",async()=>{
+  const { blocksBindingChange } = await import("./volcanoVideoCredentials.mjs");
+  const task={status:"error",volcanoCredential:{id:"account"},submissionUncertain:true};
+  assert.equal(blocksBindingChange(task),true);
+  assert.equal(blocksBindingChange({...task,reviewClosedAt:"reviewed"}),false);
+  assert.equal(blocksBindingChange({...task,submissionUncertain:false,resumeAvailable:true}),true);
+  assert.equal(blocksBindingChange({...task,status:"cancelled",resumeAvailable:true}),false);
+});

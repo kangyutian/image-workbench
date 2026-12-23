@@ -6,6 +6,7 @@ export interface WorkbenchUser {
   accountId: string;
   volcanoKeyVerifiedAt?: string;
   volcanoBindingId?: string;
+  volcanoPendingChecks?: Array<{id:string; createdAt:string}>;
   username: string;
   role: WorkbenchRole;
   volcanoVideoEnabled?: boolean;

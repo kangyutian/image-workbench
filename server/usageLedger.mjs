@@ -367,15 +367,15 @@ export class UsageLedger {
         seen.add(task.providerTaskId);
       }
       const tokens = Number(task.providerUsage?.total_tokens);
-      if (!task.providerTaskId || !Number.isSafeInteger(tokens) || tokens <= 0) {
-        if (task.status === "done" && !entry.providerTokens) report.unknown++;
-        continue;
-      }
-      if (entry.providerTokens && entry.providerTokens !== tokens) throw new Error("任务与账本 token 数量冲突。");
-      if (!entry.providerTokens || entry.status !== task.status) {
-        patches.push({ ...entry, status:task.status, providerTokens:tokens });
-        if (task.status === "done") report.addedTokens += tokens - entry.providerTokens;
-        else report.reviewTokens += tokens;
+      const usable = task.providerTaskId && Number.isSafeInteger(tokens) && tokens > 0;
+      const providerTokens = usable ? tokens : entry.providerTokens;
+      const resultCount = Array.isArray(task.results) ? task.results.length : entry.resultCount;
+      if (entry.providerTokens && entry.providerTokens !== providerTokens) throw new Error("任务与账本 token 数量冲突。");
+      if (task.status === "done" && !providerTokens) report.unknown++;
+      if (entry.providerTokens !== providerTokens || entry.status !== task.status || entry.resultCount !== resultCount) {
+        patches.push({ ...entry, status:task.status, providerTokens, resultCount });
+        if (task.status === "done") report.addedTokens += providerTokens - entry.providerTokens;
+        else report.reviewTokens += providerTokens - entry.providerTokens;
       }
     }
     report.updated = patches.length;

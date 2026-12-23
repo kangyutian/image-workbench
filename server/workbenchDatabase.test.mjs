@@ -77,3 +77,30 @@ test("official usage repair is idempotent, separates unknown and review from suc
   assert.throws(()=>ledger.repairVideoUsage([task("a"),{...task("b"),providerTaskId:"remote-a"}]),/重复/);
   assert.throws(()=>ledger.repairVideoUsage([{...task("a"),accountId:"other"}]),/账号/);
 });
+
+test("failed startup leaves no ready marker or partial imports",t=>{
+  const path=temp(t), file=path("tasks.json"), db=path("workbench.sqlite");
+  writeFileSync(file,JSON.stringify({tasks:[task("incorrect")]}));
+  let database=new WorkbenchDatabase(db,{atomicStartup:true});
+  new TaskStore({file,database});
+  database.close();
+  assert.throws(()=>readFileSync(db+".ready"));
+  writeFileSync(file,JSON.stringify({tasks:[task("correct")]}));
+  database=new WorkbenchDatabase(db,{atomicStartup:true});
+  const store=new TaskStore({file,database});
+  database.finishStartup();
+  assert.equal(store.get("incorrect"),null);
+  assert.equal(store.get("correct").status,"done");
+  database.close();
+});
+
+test("missing tokens still reconcile a successful task's stale ledger status", t=>{
+  const path=temp(t);
+  const ledger=new UsageLedger({file:path("usage"),startAt:"2026-01-01"});
+  ledger.upsertTask(task("done","running",0));
+  const done={...task("done","done",null),results:[{url:"completed"}]};
+  ledger.repairVideoUsage([done]);
+  assert.equal(ledger.get("done").status,"done");
+  assert.equal(ledger.get("done").resultCount,1);
+  assert.equal(ledger.repairVideoUsage([done]).updated,0);
+});

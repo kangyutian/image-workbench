@@ -372,7 +372,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys }: WorkspacePro
           if (!await checkpoint({ ...draft, error: problem })) break;
           continue;
         }
-        const task = await runVideoSubmission(draft, action, checkpoint, active);
+        const task = await runVideoSubmission(draft, action, checkpoint, active, draftScope);
         if (storageFailed || !active()) break;
         if (!task) continue;
         setTasks(current => [task, ...current.filter(item => item.id !== task.id)]);
@@ -489,7 +489,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys }: WorkspacePro
     setBusyTaskId(task.id);
     setError("");
     try {
-      const updated = await retryVolcanoVideoTask(task.id);
+      const updated = await retryVolcanoVideoTask(task.id,draftScope);
       setTasks((current) => [updated, ...current.filter((item) => item.id !== updated.id)]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "无法重试视频任务。");
@@ -644,7 +644,8 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys }: WorkspacePro
             {task.input.firstFrameImage && <p className="volcano-video-task-image"><ImagePlus size={14} />首帧图片：{task.input.firstFrameImage.fileName || "已上传"}</p>}
             <span className="volcano-video-task-settings">{RATIO_LABELS[task.input.ratio] || task.input.ratio} · {task.input.duration === -1 ? "智能时长" : `${task.input.duration} 秒`} · {task.input.resolution} · {task.input.generateAudio ? "有声" : "无声"}</span>
             {task.error && <p className="volcano-video-task-error">{task.error}</p>}
-            {task.submissionUncertain && <p className="volcano-video-task-warning">上游提交结果未确认，可能已计费，请勿重复提交。核对上游状态不会创建新任务。仍未确认时请联系管理员核对任务编号 {task.id}。</p>}
+            {task.reviewClosedAt && <p className="volcano-video-task-warning">管理员已于 {new Date(task.reviewClosedAt).toLocaleString("zh-CN")} 人工核对。未重新提交。</p>}
+            {task.submissionUncertain && !task.reviewClosedAt && <p className="volcano-video-task-warning">上游提交结果未确认，可能已计费，请勿重复提交。核对上游状态不会创建新任务。仍未确认时请联系管理员核对任务编号 {task.id}。</p>}
             {task.missingReferences && !task.submissionUncertain && <p className="volcano-video-task-warning">原参考素材已过期或不可访问。{task.resumeAvailable ? "恢复已有结果无需重新上传。" : "请复用提示词和参数并重新上传素材。"}</p>}
             {checkResult?.id === task.id && <p role={checkResult.failed ? "alert" : "status"}>{checkResult.message}</p>}
             {task.warning && <p className="volcano-video-task-warning">{task.warning}</p>}
@@ -653,7 +654,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys }: WorkspacePro
               {task.status === "done" && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void saveTemplate(task)}>保存为样片</button>}
               {(task.status === "queued" || task.status === "running") && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void cancel(task)}><X size={15} />取消</button>}
               {task.missingReferences && !task.submissionUncertain && <button className="secondary" type="button" disabled={locked} onClick={() => reuseSettings(task)}>复用提示词和参数</button>}
-              {task.submissionUncertain && <button className="secondary" type="button" disabled={!!busyTaskId} onClick={() => void reconcile(task.id)}><RefreshCw size={15} />核对上游状态</button>}
+              {task.submissionUncertain && !task.reviewClosedAt && <button className="secondary" type="button" disabled={!!busyTaskId} onClick={() => void reconcile(task.id)}><RefreshCw size={15} />核对上游状态</button>}
               {canRetryOrResume(task) && <button className="secondary" type="button" disabled={busyTaskId === task.id || (!task.resumeAvailable && activeTasks)} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
               {task.results[0]?.url && <a className="secondary" href={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} download><Download size={15} />下载视频</a>}
             </div>

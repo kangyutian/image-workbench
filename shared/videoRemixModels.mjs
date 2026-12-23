@@ -76,11 +76,11 @@ export function recomputeVideoRemixStatus(shots = []) {
   return "draft";
 }
 
-export function invalidateShotAfterPromptEdit(shot = {}) {
+export function invalidateShotAfterPromptEdit(shot = {}, { videoOnly = false } = {}) {
   return {
     ...shot,
-    imageStatus: shot.imageResultUrl ? "ready" : "idle",
-    imageApprovedAt: null,
+    imageStatus: videoOnly ? shot.imageStatus : shot.imageResultUrl ? "ready" : "idle",
+    imageApprovedAt: videoOnly ? shot.imageApprovedAt : null,
     videoStatus: "idle",
     videoTaskId: "",
     videoResultUrl: "",

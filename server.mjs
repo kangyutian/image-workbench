@@ -59,7 +59,7 @@ import { canUseVolcanoVideo, isVolcanoVideoTask, isVolcanoVideoTaskInput, withVo
 import { canUseModule, moduleForTask, modulesForUser, validateModuleSelection } from "./server/modulePermissions.mjs";
 import { CME_VIDEO_API_BASE_URL, CME_VIDEO_MODELS, cmeVideoFetch, createVolcanoVideoClient, normalizeVolcanoVideoInput, validateVolcanoVideoInput, volcanoVideoStatus, volcanoVideoPayloadFor, VOLCANO_VIDEO_MODELS } from "./server/volcanoVideo.mjs";
 import { runVolcanoVideoTask } from "./server/volcanoVideoWorker.mjs";
-import { createVolcanoBindings } from "./server/volcanoVideoCredentials.mjs";
+import { blocksBindingChange, createVolcanoBindings } from "./server/volcanoVideoCredentials.mjs";
 import { createVolcanoAccountKeyStore } from "./server/volcanoVideoAccountKeys.mjs";
 import { createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
 import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } from "./server/assetLibrary.mjs";
@@ -101,7 +101,7 @@ loadLocalEnv();
 const mcpConfig = mcpConfigFromEnv();
 const databaseFile = resolve("data", "workbench.sqlite");
 const database = process.env.WORKBENCH_STORAGE === "sqlite" || existsSync(databaseFile) || existsSync(databaseFile + ".ready")
-  ? new WorkbenchDatabase(databaseFile) : null;
+  ? new WorkbenchDatabase(databaseFile, {atomicStartup:true}) : null;
 const taskStore = new TaskStore({ file: tasksFile, database });
 const assetLibrary = new AssetLibrary({ file: resolve("data", "assets.json") });
 const videoTemplates = new VideoTemplateStore({ file: resolve("data", "video-templates.json") });
@@ -288,7 +288,11 @@ function migrateStoredAccountIds() {
 }
 
 migrateStoredAccountIds();
-if (database) console.info("[usage] official video", usageLedger.repairVideoUsage(taskStore.list()));
+if (database) {
+  const summary = usageLedger.repairVideoUsage(taskStore.list());
+  database.finishStartup();
+  console.info("[usage] official video", summary);
+}
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -1327,6 +1331,7 @@ function persistTask(operation, queueBilling = false) {
 }
 
 function patchTaskAndUsage(id, changes, queueBilling = false) {
+  if (changes.status === "cancelled") changes = { ...changes, resumeAvailable:false };
   const task = persistTask(() => taskStore.patch(id, changes), queueBilling);
   if (task && ["done", "error"].includes(task.status)) syncVideoRemixChildTask(id);
   return task;
@@ -1811,23 +1816,27 @@ async function handleVideoRemixProductImage(req, res, owner) {
 
 async function handleVideoRemixScriptPatch(req, res, owner) {
   const id = decodeURIComponent(req.url.match(/^\/workbench\/video-remixes\/([^/?]+)\/script/)?.[1] || "");
-  const project = videoRemixProjectOrNotFound(id, owner);
-  if (!project) return sendJson(res, 404, { message: "视频再生项目不存在。" });
   try {
     const body = await readJsonBody(req);
+    const project = videoRemixProjectOrNotFound(id, owner);
+    if (!project) return sendJson(res, 404, { message: "视频再生项目不存在。" });
     const shots = Array.isArray(body?.shots) ? body.shots.map((shot, index) => {
       const previous = project.shots.find((item) => item.id === shot.id) || {};
       const sourceFrame = previous.sourceFrame || project.frames[0] || null;
-      return { ...previous, ...shot, id: String(shot.id || previous.id || `shot-${String(index + 1).padStart(2, "0")}`), order: index + 1, sourceFrame };
+      const edits = Object.fromEntries(["startSeconds","endSeconds","sceneSummary","imagePrompt","videoPrompt"]
+        .filter(key => Object.hasOwn(shot,key)).map(key=>[key,shot[key]]));
+      return { ...previous, ...edits, id: String(shot.id || previous.id || `shot-${String(index + 1).padStart(2, "0")}`), order: index + 1, sourceFrame };
     }) : project.shots;
     const errors = validateVideoRemixDraft({ ...project, shots });
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
     const resetGenerated = body?.resetGenerated === true;
     const changedShots = shots.map((shot) => {
       const previous = project.shots.find((item) => item.id === shot.id);
-      const promptChanged = previous && ["startSeconds", "endSeconds", "sceneSummary", "imagePrompt", "videoPrompt"].some((key) => String(previous[key] ?? "") !== String(shot[key] ?? ""));
+      const imageChanged = previous && ["startSeconds", "endSeconds", "sceneSummary", "imagePrompt"].some((key) => String(previous[key] ?? "") !== String(shot[key] ?? ""));
       if (resetGenerated) return { ...shot, imageStatus: "idle", imageTaskId: "", imageResultUrl: "", imageError: "", imageApprovedAt: null, videoStatus: "idle", videoTaskId: "", videoResultUrl: "", videoError: "" };
-      return promptChanged ? invalidateShotAfterPromptEdit(shot) : shot;
+      if (imageChanged) return invalidateShotAfterPromptEdit(shot);
+      if (previous && previous.videoPrompt !== shot.videoPrompt) return invalidateShotAfterPromptEdit(shot,{videoOnly:true});
+      return shot;
     });
     const updated = videoRemixStore.replaceShots(id, changedShots);
     const patched = videoRemixStore.patch(id, { title: String(body?.title ?? project.title).trim().slice(0, 160), overallScript: String(body?.overallScript ?? project.overallScript).trim().slice(0, 10000), status: updated.status === "draft" ? "script_review" : updated.status, error: "" });
@@ -2070,9 +2079,7 @@ function requireVolcanoVideoUser(req, res) {
 }
 
 function busyVideoAccount(accountId) {
-  return taskStore.list().some(task => task.accountId === accountId && isVolcanoVideoTask(task) &&
-    (["queued", "running", "cancel_requested"].includes(task.status) ||
-      (task.resumeAvailable && task.volcanoCredential?.id === "account")));
+  return taskStore.list(accountId).some(task => isVolcanoVideoTask(task) && blocksBindingChange(task));
 }
 
 const volcanoBindings = createVolcanoBindings({
@@ -2135,7 +2142,7 @@ function volcanoVideoFingerprint(input) {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-function enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint, retryOf = null) {
+function enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint, retryOf = null, submissionDigest = null) {
   const existing = taskStore.list(owner.accountId).find((task) => isVolcanoVideoTask(task)
     && task.accountId === owner.accountId
     && task.input?.idempotencyKey === idempotencyKey);
@@ -2179,7 +2186,7 @@ function enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint,
   const task = createTaskAndUsage({
     id, owner: ownerInfo, kind: "video", expectedPredictionCount: 1, status: "queued",
     input, results: [], error: "", predictionId: null, predictionIds: [], retryOf, volcanoCredential,
-    submissionTag: randomBytes(32).toString("hex"),
+    submissionDigest, submissionTag: randomBytes(32).toString("hex"),
   });
   taskScheduler.enqueue(task);
   return { task, created: true };
@@ -2221,7 +2228,7 @@ async function handleVolcanoVideoTaskCreate(req, res) {
     const models = volcanoModelsForCredential(volcanoKeyForAccount(owner.accountId));
     const errors = validateVolcanoVideoInput(body, referenceVideoDurations, models);
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
-    const queued = enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint);
+    const queued = enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint, null, volcanoVideoFingerprint(body));
     sendJson(res, queued.created ? 202 : 200, { task: publicTask(queued.task) });
   } catch (error) {
     sendJson(res, Number(error?.statusCode || 400), { message: error instanceof Error ? error.message : "无法创建视频任务。" });
@@ -2247,13 +2254,13 @@ function publicVideoTask(task, owner) {
 async function reconcileVideoSubmission(res, owner, id) {
   const task = taskStore.get(id);
   if (!isVolcanoVideoTask(task) || task.accountId !== owner.accountId) return sendJson(res,404,{message:"未找到任务。"});
-  if (!task.submissionUncertain || task.providerTaskId) return sendJson(res,409,{message:"任务已有处理结果，请刷新。"});
+  if (task.reviewClosedAt || !task.submissionUncertain || task.providerTaskId) return sendJson(res,409,{message:"任务已有处理结果，请刷新。"});
   const manual = "无法唯一匹配上游记录。请管理员按提交时间和任务编号核对账单，系统不会再次提交。";
   if (!task.submissionTag) return sendJson(res,409,{message:manual});
   try {
     const {items} = await volcanoVideoClient(task).recentTasks();
     const current = taskStore.get(id);
-    if (!current?.submissionUncertain || current.providerTaskId) return sendJson(res,409,{message:"任务状态已更新，请刷新。"});
+    if (!current?.submissionUncertain || current.reviewClosedAt || current.providerTaskId) return sendJson(res,409,{message:"任务状态已更新，请刷新。"});
     volcanoKeyForTask(current);
     const providerTaskId = matchingSubmission(current, items, taskStore.list());
     if (!providerTaskId) return sendJson(res,409,{message:manual});
@@ -2342,7 +2349,7 @@ async function handleVolcanoVideoTaskCancel(req, res, owner) {
   } catch (error) {
     const statusCode = Number(error?.statusCode || 502);
     if (error?.code === "VOLCANO_KEY_UNAVAILABLE") return sendJson(res, statusCode, { message: error.message });
-    sendJson(res, statusCode, { message: statusCode === 409 ? "该任务已开始生成，火山方舟暂不支持取消。" : "暂时无法向火山方舟确认取消状态，请稍后重试。" });
+    sendJson(res, statusCode, { message: statusCode === 409 ? "该任务已开始生成，当前渠道暂不支持取消。" : "暂时无法向视频渠道确认取消状态，请稍后重试。" });
   }
 }
 
@@ -2414,6 +2421,10 @@ function requireUser(req, res) {
   const user = currentUser(req);
   if (!user) {
     sendJson(res, 401, { message: "Please sign in to continue." });
+    return null;
+  }
+  if (req.headers["x-workbench-account"] && req.headers["x-workbench-account"] !== user.accountId) {
+    sendJson(res, 412, {message:"登录账号已切换，已停止本次请求。请刷新页面后使用当前账号。"});
     return null;
   }
   return user;
@@ -2681,12 +2692,24 @@ function handleLogout(req, res) {
 function handleUsersList(req, res) {
   if (!requireAdmin(req, res)) return;
   res.setHeader("Cache-Control", "no-store");
+  const checks = taskStore.list().filter(task=>isVolcanoVideoTask(task) && task.submissionUncertain && !task.reviewClosedAt);
   const users = volcanoBindings.describe().map(user => ({
+    volcanoPendingChecks: checks.filter(task=>task.accountId===user.accountId).map(({id,createdAt})=>({id,createdAt})),
     ...publicUser(user), volcanoAccountKeyConfigured: user.volcanoAccountKeyConfigured,
     volcanoAccountKeyProvider: user.volcanoAccountKeyProvider, volcanoBindingId: user.volcanoBindingId,
     volcanoKeyVerifiedAt: user.volcanoKeyVerifiedAt,
   }));
   sendJson(res, 200, { users });
+}
+
+function reviewVideoSubmission(req, res, accountId, taskId) {
+  const actor = requireAdmin(req,res);
+  if (!actor) return;
+  const task = taskStore.get(taskId);
+  if (!isVolcanoVideoTask(task) || task.accountId !== accountId) return sendJson(res,404,{message:"任务不存在。"});
+  if (!task.submissionUncertain || task.status !== "error") return sendJson(res,409,{message:"任务状态已更新，请刷新。"});
+  taskStore.patch(task.id, { reviewClosedAt: new Date().toISOString(), reviewedBy: actor.accountId });
+  sendJson(res,200,{ok:true});
 }
 
 async function handleVolcanoAccountKeySave(req, res) {
@@ -3183,6 +3206,12 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
+  const review = req.url?.match(/^\/admin\/users\/([a-zA-Z0-9_-]+)\/volcano-submissions\/([a-zA-Z0-9_-]+)\/review$/);
+  if (req.method === "POST" && review) {
+    reviewVideoSubmission(req, res, review[1], review[2]);
+    return;
+  }
+
   if (req.url?.startsWith("/admin/users") && req.method === "GET") {
     handleUsersList(req, res);
     return;
@@ -3378,6 +3407,9 @@ const httpServer = createServer((req, res) => {
     if (!user) return;
     const task = taskStore.list(user.accountId).find(item => isVolcanoVideoTask(item) && item.accountId === user.accountId && item.input.idempotencyKey === lookup[1]);
     res.setHeader("Cache-Control", "no-store");
+    if (task?.submissionDigest && req.headers["x-workbench-content"] && req.headers["x-workbench-content"] !== task.submissionDigest) {
+      return sendJson(res,409,{message:"该提交编号已用于另一组参数。"});
+    }
     return task ? sendJson(res, 200, { task: publicVideoTask(task, user) }) : sendJson(res, 404, { message: "尚未找到这笔提交。" });
   }
 
@@ -3671,7 +3703,7 @@ for (const task of taskStore.list().filter((item) => !item.suiteId)) {
   if (action === "cancel") patchTaskAndUsage(task.id, { status: "cancelled", cancelledAt: new Date().toISOString() }, true);
 }
 
-recoverSuites(taskStore, productSuiteStore, task => taskScheduler.enqueue(task));
+recoverSuites(taskStore, productSuiteStore, task => taskScheduler.enqueue(task), (id, changes) => patchTaskAndUsage(id,changes,true));
 
 async function checkMigratedAccounts() {
   let verified = 0, failed = 0;

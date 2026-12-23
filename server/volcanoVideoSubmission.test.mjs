@@ -108,3 +108,20 @@ test("removal protects directly named references and renumbers only later mentio
   assert.equal(renumberMentions("@视频2 @视频3", "video", 2, -1), null);
   assert.equal(renumberMentions("@图片1 @图片2 @图片6", "image", 2, 2, 2), "@图片1 @图片4 @图片6");
 });
+
+test("a conflicting submission does not acknowledge another tab's task",async t=>{
+  const {runVideoSubmission}=await loadDrafts();
+  const requests=[];
+  let saved;
+  t.mock.method(globalThis,"fetch",async (path,init)=>{
+    requests.push(path);
+    assert.equal(init.headers["X-Workbench-Account"],"original");
+    return init.method==="POST" ? Response.json({message:"提交编号冲突"},{status:409}) : Response.json({task});
+  });
+  const result=await runVideoSubmission(draft,"submit",async next=>{saved=next;return true},()=>true,"original");
+  assert.equal(result,null);
+  assert.equal(requests.length,1);
+  assert.notEqual(saved.id,draft.id);
+  assert.equal(saved.prompt,draft.prompt);
+  assert.equal(saved.pending,undefined);
+});

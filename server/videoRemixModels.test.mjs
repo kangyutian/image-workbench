@@ -114,3 +114,11 @@ test("declares only the supported fixed-duration video models", () => {
   assert.equal(VIDEO_REMIX_VIDEO_MODELS.has("kling-3-std-motion-control"), false);
   assert.equal(VIDEO_REMIX_VIDEO_MODELS.has("kling-3-pro-image-to-video"), true);
 });
+
+test("a video prompt edit retains the approved image",()=>{
+  const shot={imageApprovedAt:"2026-01-01",imageStatus:"approved",imageResultUrl:"x",videoStatus:"error"};
+  const updated=invalidateShotAfterPromptEdit(shot,{videoOnly:true});
+  assert.equal(updated.imageStatus,"approved");
+  assert.equal(updated.videoStatus,"idle");
+  assert.equal(updated.imageApprovedAt,shot.imageApprovedAt);
+});

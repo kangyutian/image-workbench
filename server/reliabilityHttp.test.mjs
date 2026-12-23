@@ -53,6 +53,10 @@ test("real HTTP project uploads, restart recovery, missing assets, default permi
   await start();
   const login=await request("/auth/login",{username:"testadmin",password});
   assert.equal(login.status,200);
+  const stale = await fetch("http://127.0.0.1:"+port+"/workbench/volcano-video/tasks", {
+    method:"POST", headers:{cookie,"X-Workbench-Account":"wrong-user"},body:"{}",
+  });
+  assert.equal(stale.status,412);
   const base="/workbench/video-remixes";
   const {project}=await request(base,{aspectRatio:"9:16"});
   const dataUrl="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
