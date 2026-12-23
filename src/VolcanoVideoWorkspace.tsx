@@ -1,7 +1,8 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
 import { listVideoReferences, uploadVideoReference as uploadVideoReferenceAsset, type LibraryAsset } from "./lib/assetApi";
 import { VideoCanvasWorkspace } from "./VideoCanvasWorkspace";
+import { VolcanoVideoKeyAdmin } from "./VolcanoVideoKeyAdmin";
 import {
   cancelVolcanoVideoTask,
   createVolcanoVideoTask,
@@ -93,7 +94,7 @@ function formatDate(value: string) {
   return new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 }
 
-export function VolcanoVideoWorkspace() {
+export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }) {
   const [capabilities, setCapabilities] = useState<VolcanoVideoCapabilities | null>(null);
   const [tasks, setTasks] = useState<VolcanoVideoTask[]>([]);
   const [model, setModel] = useState<VolcanoVideoModelId>("doubao-seedance-2.0");
@@ -106,13 +107,14 @@ export function VolcanoVideoWorkspace() {
   const [references, setReferences] = useState<VideoReference[]>([]);
   const [drafts, setDrafts] = useState<VideoDraft[]>([]);
   const [templates, setTemplates] = useState<VideoTemplate[]>([]);
-  const [showCanvas, setShowCanvas] = useState(false);
+  const [view, setView] = useState<"create" | "canvas" | "keys" | "usage">("create");
   const [canvasOpened, setCanvasOpened] = useState(false);
   const [readingImage, setReadingImage] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState("");
   const [error, setError] = useState("");
+  const [historyFilter, setHistoryFilter] = useState<"all" | "active" | "done" | "error">("all");
   const [hasLoadedTasks, setHasLoadedTasks] = useState(false);
   const [assetChoices, setAssetChoices] = useState<LibraryAsset[]>([]);
   const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
@@ -121,11 +123,16 @@ export function VolcanoVideoWorkspace() {
   const videoReferenceInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeTasks = useMemo(() => tasks.some((task) => task.status === "queued" || task.status === "running"), [tasks]);
+  const activeTaskCount = tasks.filter((task) => task.status === "queued" || task.status === "running").length;
+  const visibleTasks = tasks.filter((task) => historyFilter === "all"
+    || (historyFilter === "active" ? task.status === "queued" || task.status === "running" : task.status === historyFilter));
   const modelInfo = capabilities?.models.find((item) => item.id === model);
   const fallbackMaxDuration = model.startsWith("doubao-seedance-2.5") ? 30 : 15;
   const maxImages = modelInfo?.maxImages || 9;
   const maxVideos = modelInfo?.maxVideos || 3;
-  const durationOptions = Array.from({ length: fallbackMaxDuration - 3 }, (_, index) => index + 4);
+  const minDuration = modelInfo?.minDuration ?? 4;
+  const maxDuration = modelInfo?.maxDuration ?? fallbackMaxDuration;
+  const durationOptions = Array.from({ length: maxDuration - minDuration + 1 }, (_, index) => index + minDuration);
 
   function addAssetReference(asset: LibraryAsset, selection = mention, availableAssets = assetChoices) {
     if (asset.kind === "image") {
@@ -187,13 +194,21 @@ export function VolcanoVideoWorkspace() {
     setResolution(task.input.resolution); setDuration(task.input.duration); setGenerateAudio(task.input.generateAudio);
     setReferenceImages([]);
     setReferences(nextReferences);
-    setShowCanvas(false);
+    setView("create");
   }
 
   async function refreshTasks() {
     const next = await loadVolcanoVideoTasks();
     setTasks(next);
     setHasLoadedTasks(true);
+  }
+
+  async function refreshCapabilities() {
+    try {
+      setCapabilities(await loadVolcanoVideoCapabilities());
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法刷新火山视频配置。");
+    }
   }
 
   useEffect(() => {
@@ -372,27 +387,50 @@ export function VolcanoVideoWorkspace() {
 
   return <section className="volcano-video-workspace">
     <header className="volcano-video-heading">
-      <div><p className="eyebrow">SEEDANCE 2.0 / 2.5</p><h1>火山官方视频</h1><p>输入提示词，上传多种参考素材，支持批量生成与样片复用。</p></div>
-      <button className="icon-button" type="button" title="刷新任务" aria-label="刷新任务" onClick={() => void refreshTasks().catch((cause) => setError(cause instanceof Error ? cause.message : "刷新失败。"))}>
-        <RefreshCw size={17} />
-      </button>
+      <div><h1>火山官方视频</h1><p>用 Seedance 将提示词、参考图和参考视频生成新片段。</p></div>
     </header>
 
+    <nav className="volcano-video-nav" aria-label="火山视频工作区">
+      <button type="button" aria-pressed={view === "create"} onClick={() => { setView("create"); void refreshCapabilities(); }}>视频生成</button>
+      <button type="button" aria-pressed={view === "canvas"} onClick={() => { setCanvasOpened(true); setView("canvas"); }}>视频画布</button>
+      {adminUsage && <>
+        <button type="button" aria-pressed={view === "keys"} onClick={() => setView("keys")}>密钥分配</button>
+        <button type="button" aria-pressed={view === "usage"} onClick={() => setView("usage")}>账号用量</button>
+      </>}
+    </nav>
+    {canvasOpened && <div hidden={view !== "canvas"}><VideoCanvasWorkspace onUseAssets={useCanvasAssets} /></div>}
+    {view === "keys" && adminUsage && <VolcanoVideoKeyAdmin onChange={() => void refreshCapabilities()} />}
+    {view === "usage" && adminUsage}
+
+    <div className="volcano-video-create" hidden={view !== "create"}>
     {error && <div className="volcano-video-alert" role="alert"><AlertTriangle size={17} />{error}</div>}
     {!loading && capabilities && !capabilities.configured && <div className="volcano-video-setup" role="status">
-      <AlertTriangle size={18} /><span>官方视频服务尚未配置，管理员完成服务端密钥配置后即可生成。</span>
+      <AlertTriangle size={18} /><span>{capabilities.configurationMessage || "请联系管理员配置火山视频密钥。"}</span>
     </div>}
-
-    <div><button type="button" className="secondary" onClick={() => { setCanvasOpened(true); setShowCanvas(current => !current); }}>{showCanvas ? "收起画布" : "打开视频画布"}</button></div>
-    {canvasOpened && <div hidden={!showCanvas}><VideoCanvasWorkspace onUseAssets={useCanvasAssets} /></div>}
-
-    <form className="panel volcano-video-form" onSubmit={submit}>
+    <form className="panel volcano-video-form volcano-video-composer" onSubmit={submit}>
+      <div className="field volcano-prompt-field"><div className="volcano-prompt-heading"><label htmlFor="volcano-prompt">提示词</label><small>{prompt.length}/2000</small></div><textarea id="volcano-prompt" ref={promptRef} value={prompt} disabled={readingImage} onChange={(event) => {
+        const value = event.target.value; const cursor = event.target.selectionStart; setPrompt(value);
+        const match = value.slice(0, cursor).match(/@([^\s@]{0,40})$/);
+        if (!match || submitting) { setMention(null); return; }
+        setMention({ start: cursor - match[0].length, end: cursor, query: match[1] });
+        void listVideoReferences().then(items => setAssetChoices(items.filter(item => item.kind === "image" || item.kind === "video"))).catch(() => setAssetChoices([]));
+      }} maxLength={2000} rows={5} placeholder="描述主体、镜头运动、节奏与氛围；输入 @ 引用已上传的图片或视频" />
+        {mention && <div className="volcano-mention-list" role="listbox" aria-label="选择图片或视频素材">
+          {assetChoices.filter(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())).slice(0, 10).map(asset => <button type="button" role="option" aria-selected="false" key={asset.id} disabled={readingImage || submitting} onClick={() => void selectMention(asset)}>{asset.name} · {asset.kind === "image" ? "图片" : "视频"} · {asset.shared ? "共享" : "个人"}</button>)}
+          {!assetChoices.some(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())) && <span>没有匹配的图片或视频素材；请先上传或检查素材库权限。</span>}
+          <button type="button" onClick={() => setMention(null)}>关闭</button>
+        </div>}
+      </div>
       <div className="volcano-video-settings">
+        <h2>生成参数</h2>
         <label className="field"><span>模型</span><select value={model} onChange={(event) => {
           const next = event.target.value as VolcanoVideoModelId;
           const nextModel = capabilities?.models.find(item => item.id === next);
           setModel(next);
           if (nextModel && !nextModel.resolutions.includes(resolution)) setResolution("720p");
+          if (nextModel && duration !== -1 && (duration < nextModel.minDuration || duration > nextModel.maxDuration)) {
+            setDuration(Math.min(nextModel.maxDuration, Math.max(nextModel.minDuration, duration)));
+          }
         }}>
         {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.replace("doubao-", "").replace(/-/g, " "), minDuration: 4, maxDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxImages: id === "doubao-seedance-2.5" ? 30 : id === "doubao-seedance-2.5-flash" ? 10 : 9, maxVideos: id === "doubao-seedance-2.5" ? 10 : id === "doubao-seedance-2.5-flash" ? 5 : 3, maxAudios: id === "doubao-seedance-2.5" ? 10 : id === "doubao-seedance-2.5-flash" ? 5 : 3, maxReferenceVideoDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxTotalReferenceVideoDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, resolutions: id.endsWith("mini") || id.endsWith("flash") || id.endsWith("fast") ? ["480p", "720p"] : ["480p", "720p", "1080p"] }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>
@@ -406,23 +444,11 @@ export function VolcanoVideoWorkspace() {
           {(modelInfo?.resolutions || ["480p", "720p", "1080p"]).map((value) => <option key={value} value={value}>{value}</option>)}
         </select></label>
         <label className="volcano-audio-toggle"><input type="checkbox" checked={generateAudio} onChange={(event) => setGenerateAudio(event.target.checked)} /><span><strong>生成音频</strong><small>同步生成对白、音效和配乐</small></span></label>
+        {!!capabilities?.unavailableModels?.length && <p className="volcano-video-catalog-note" role="status">上游暂未提供 {capabilities.unavailableModels.join("、")}。</p>}
       </div>
-      {capabilities?.unavailableModels?.length ? <p className="volcano-video-catalog-note" role="status">移动云模型目录当前提供 {capabilities.models.map(item => item.label).join("、")}；暂未提供 {capabilities.unavailableModels.join("、")}。</p> : null}
-      <div className="field volcano-prompt-field"><label htmlFor="volcano-prompt">提示词</label><textarea id="volcano-prompt" ref={promptRef} value={prompt} disabled={readingImage} onChange={(event) => {
-        const value = event.target.value; const cursor = event.target.selectionStart; setPrompt(value);
-        const match = value.slice(0, cursor).match(/@([^\s@]{0,40})$/);
-        if (!match || submitting) { setMention(null); return; }
-        setMention({ start: cursor - match[0].length, end: cursor, query: match[1] });
-        void listVideoReferences().then(items => setAssetChoices(items.filter(item => item.kind === "image" || item.kind === "video"))).catch(() => setAssetChoices([]));
-      }} maxLength={2000} rows={5} placeholder="描述主体、镜头运动、节奏与氛围；输入 @ 引用已上传的图片或视频" />
-        {mention && <div className="volcano-mention-list" role="listbox" aria-label="选择图片或视频素材">
-          {assetChoices.filter(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())).slice(0, 10).map(asset => <button type="button" role="option" aria-selected="false" key={asset.id} disabled={readingImage || submitting} onClick={() => void selectMention(asset)}>{asset.name} · {asset.kind === "image" ? "图片" : "视频"} · {asset.shared ? "共享" : "个人"}</button>)}
-          {!assetChoices.some(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())) && <span>没有匹配的图片或视频素材；请先上传或检查素材库权限。</span>}
-          <button type="button" onClick={() => setMention(null)}>关闭</button>
-        </div>}
-      </div>
+      <div className="volcano-video-references">
       <section className="volcano-video-image-field" aria-label="参考图片">
-        <div className="volcano-video-image-heading"><div><strong>参考图片（{referenceImages.length + references.filter(item => item.type === "image").length}/{maxImages}）</strong><span>Seedance 2.5 最多 30 张；2.5 Flash 最多 10 张；Seedance 2.0 系列最多 9 张。</span></div>
+        <div className="volcano-video-image-heading"><div><strong>参考图片（{referenceImages.length + references.filter(item => item.type === "image").length}/{maxImages}）</strong><span>单张小于 30 MB，合计不超过 40 MB。</span></div>
           <input ref={firstFrameInputRef} type="file" accept="image/*" multiple hidden onChange={(event) => {
             const files = Array.from(event.target.files || []);
             event.currentTarget.value = "";
@@ -439,7 +465,6 @@ export function VolcanoVideoWorkspace() {
           <div><strong>图片{index + 1}：{image.fileName}</strong><span>{formatImageSize(image.size)}</span></div>
           <button className="ghost" type="button" disabled={submitting || readingImage} onClick={() => { if (/图片\s*\d+/.test(prompt)) { setError("请先删除提示词中的图片编号，再移除参考图，避免编号错位。"); return; } setReferenceImages(current => current.filter((_, i) => i !== index)); }} aria-label={`移除图片${index + 1}`}><X size={16} />移除</button>
         </div>)}
-        <p className="volcano-video-image-help">单张小于 30MB，合计不超过 40MB。</p>
       </section>
       <section className="volcano-video-image-field" aria-label="参考视频">
         <div className="volcano-video-image-heading"><div><strong>参考视频（{references.filter(item => item.type === "video").length}/{maxVideos}）</strong><span>上传 MP4 或 MOV，用于参考动作、风格或镜头节奏；单个文件不超过 200 MB，单条及总时长受所选模型限制。</span></div>
@@ -460,11 +485,15 @@ export function VolcanoVideoWorkspace() {
           </div>;
         })}
       </section>
-      <footer className="volcano-video-form-footer"><span>{modelInfo ? `${modelInfo.minDuration}–${modelInfo.maxDuration} 秒` : "Seedance 视频生成"} · {prompt.length}/2000</span>
-        <button className="secondary" type="button" disabled={submitting || readingImage || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
-        <button className="primary" type="submit" disabled={submitting || readingImage || !capabilities?.configured || (!prompt.trim() && !referenceImages.length && !references.length)}>
-          {submitting ? <Loader2 className="spin" size={17} /> : <Play size={16} fill="currentColor" />}{submitting ? "提交中" : "开始生成"}
-        </button>
+      </div>
+      <footer className="volcano-video-form-footer">
+        <span>{drafts.length ? `${drafts.length} 个批量草稿` : ""}</span>
+        <div>
+          <button className="secondary" type="button" disabled={submitting || readingImage || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
+          <button className="primary" type="submit" disabled={submitting || readingImage || !capabilities?.configured || (!prompt.trim() && !referenceImages.length && !references.length)}>
+            {submitting ? <Loader2 className="spin" size={17} /> : <Play size={16} fill="currentColor" />}{submitting ? "提交中" : "开始生成"}
+          </button>
+        </div>
       </footer>
     </form>
 
@@ -487,9 +516,17 @@ export function VolcanoVideoWorkspace() {
     </section>}
 
     <section className="volcano-video-history" aria-label="官方视频任务">
-      <header><div><h2>任务记录</h2><span>{tasks.length} 个任务{activeTasks ? " · 正在处理" : ""} · 视频保留 30 天</span></div></header>
-      {loading ? <div className="volcano-video-empty"><Loader2 className="spin" size={20} />正在载入任务</div> : !hasLoadedTasks || tasks.length === 0 ? <div className="volcano-video-empty"><Video size={25} /><strong>还没有官方视频任务</strong></div> : <div className="volcano-video-task-list">
-        {tasks.map((task) => <article className="panel volcano-video-task" key={task.id}>
+      <header>
+        <div><h2>任务记录</h2><span>{tasks.length} 个任务{activeTasks ? ` · ${activeTaskCount} 个待完成` : ""} · 视频保留 30 天</span></div>
+        <div className="volcano-history-controls">
+          <select aria-label="筛选任务状态" value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value as typeof historyFilter)}>
+            <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="error">失败</option>
+          </select>
+          <button className="icon-button" type="button" title="刷新任务" aria-label="刷新任务" onClick={() => void refreshTasks().catch((cause) => setError(cause instanceof Error ? cause.message : "刷新失败。"))}><RefreshCw size={17} /></button>
+        </div>
+      </header>
+      {loading ? <div className="volcano-video-empty"><Loader2 className="spin" size={20} />正在载入任务</div> : !visibleTasks.length ? <div className="volcano-video-empty"><Video size={25} /><strong>{!hasLoadedTasks ? "任务记录暂不可用" : tasks.length ? "此状态下暂无任务" : "还没有官方视频任务"}</strong></div> : <div className="volcano-video-task-list">
+        {visibleTasks.map((task) => <article className="panel volcano-video-task" key={task.id}>
           <div className="volcano-video-task-info">
             <div className="volcano-video-task-meta"><span className={`status-pill status-${task.status === "done" ? "done" : task.status === "error" ? "error" : task.status === "cancelled" ? "cancelled" : "running"}`}>{statusLabel(task.status)}</span><strong>{capabilities?.models.find(model => model.id === task.input.model)?.label || task.input.model}</strong><time>{formatDate(task.createdAt)}</time></div>
             <p className="volcano-video-task-prompt">{task.input.prompt}</p>
@@ -511,5 +548,6 @@ export function VolcanoVideoWorkspace() {
         </article>)}
       </div>}
     </section>
+    </div>
   </section>;
 }

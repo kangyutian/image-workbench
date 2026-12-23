@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -397,7 +397,7 @@ function createVideoDraft(): VideoDraft {
   return { id: createId(), modelId: "seedance-2-mini-image-to-video", prompt: "", startImage: null, endImage: null, motionVideo: null, status: "idle", error: "" };
 }
 
-function App({ user }: { user: WorkbenchUser }) {
+function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: ReactNode }) {
   const [provider, setProvider] = useState<ProviderId>("image2");
   const [nanoModel, setNanoModel] = useState<NanoModelId>(DEFAULT_IMAGE2_MODEL);
   const [aspectRatio, setAspectRatio] = useState("9:16");
@@ -1406,7 +1406,7 @@ function App({ user }: { user: WorkbenchUser }) {
             <div className="status-strip"><span>{tasks.length + videoTasks.length + cutoutTasks.length}/{MAX_TASKS} 个任务</span><span>{resultCount} 张结果图</span><span>运行中 {activeImageCount + activeVideoCount}</span></div>
           </header>}
 
-      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace /> : creationKind === "image" ? <section className="image-batch-desk">
+      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace adminUsage={volcanoUsage} /> : creationKind === "image" ? <section className="image-batch-desk">
         <div className="batch-heading">
           <div>
             <p className="eyebrow">Batch</p>

@@ -1,3 +1,5 @@
+import { Agent, request as httpsRequest } from "node:https";
+
 export const VOLCANO_VIDEO_API_BASE_URL = "https://ark.cn-beijing.volces.com";
 export const VOLCANO_VIDEO_MODELS = Object.freeze({
   "doubao-seedance-2.0": Object.freeze({ apiModelId: "doubao-seedance-2-0-260128", label: "Seedance 2.0", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, maxReferenceVideoDuration: 15, maxTotalReferenceVideoDuration: 15, resolutions: ["480p", "720p", "1080p"] }),
@@ -6,6 +8,38 @@ export const VOLCANO_VIDEO_MODELS = Object.freeze({
   "doubao-seedance-2.5": Object.freeze({ apiModelId: "doubao-seedance-2-5-260628", label: "Seedance 2.5", minDuration: 4, maxDuration: 30, maxImages: 30, maxVideos: 10, maxAudios: 10, maxReferenceVideoDuration: 30, maxTotalReferenceVideoDuration: 30, resolutions: ["480p", "720p", "1080p"] }),
   "doubao-seedance-2.5-flash": Object.freeze({ apiModelId: "doubao-seedance-2-5-flash-261115", label: "Seedance 2.5 Flash", minDuration: 4, maxDuration: 30, maxImages: 10, maxVideos: 5, maxAudios: 5, maxReferenceVideoDuration: 30, maxTotalReferenceVideoDuration: 30, resolutions: ["480p", "720p"] }),
 });
+
+export const CME_VIDEO_API_BASE_URL = "https://zhenze-huhehaote.cmecloud.cn";
+const cmeModelIds = {
+  "doubao-seedance-2.0": "gdmz/doubao-seedance-2.0",
+  "doubao-seedance-2.5": "doubao-seedance-2.5",
+};
+export const CME_VIDEO_MODELS = Object.freeze(Object.fromEntries(Object.entries(VOLCANO_VIDEO_MODELS).map(
+  ([id, model]) => [id, Object.freeze({ ...model, apiModelId: cmeModelIds[id] || null })],
+)));
+
+const cmeAgent = new Agent({ keepAlive: true, maxSockets: 8 });
+
+export function cmeVideoFetch(url, { method, headers, body, signal }) {
+  // The MoMA gateway resolves to both families, but this server reaches it over IPv4.
+  // Allow the normal HTTPS connection timeout instead of the short family-probing timeout.
+  const requestHeaders = body === undefined ? headers : { ...headers, "Content-Length": Buffer.byteLength(body) };
+  return new Promise((resolve, reject) => {
+    const request = httpsRequest(url, { method, headers: requestHeaders, signal, family: 4, agent: cmeAgent }, (response) => {
+      resolve({
+        status: response.statusCode,
+        ok: response.statusCode >= 200 && response.statusCode < 300,
+        async json() {
+          const chunks = [];
+          for await (const chunk of response) chunks.push(chunk);
+          return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        },
+      });
+    });
+    request.once("error", reject);
+    request.end(body);
+  });
+}
 
 const RATIOS = new Set(["16:9", "4:3", "1:1", "3:4", "9:16", "21:9", "adaptive"]);
 const RESOLUTIONS = new Set(["480p", "720p", "1080p"]);
@@ -47,13 +81,13 @@ export function normalizeVolcanoVideoInput(input = {}) {
   return defaults;
 }
 
-export function validateVolcanoVideoInput(input = {}, referenceVideoDurations = null) {
+export function validateVolcanoVideoInput(input = {}, referenceVideoDurations = null, models = VOLCANO_VIDEO_MODELS) {
   const normalized = normalizeVolcanoVideoInput(input);
-  const selectedModel = VOLCANO_VIDEO_MODELS[normalized.model];
-  const model = selectedModel || VOLCANO_VIDEO_MODELS["doubao-seedance-2.0"];
+  const selectedModel = models[normalized.model];
+  const model = selectedModel || models["doubao-seedance-2.0"];
   const errors = [];
   if (!selectedModel) errors.push("请选择有效的 Seedance 模型。");
-  else if (!selectedModel.apiModelId) errors.push(`${selectedModel.label}目前未在火山方舟上游模型目录中提供。`);
+  else if (!selectedModel.apiModelId) errors.push(`${selectedModel.label}目前未在此账号的上游模型目录中提供。`);
   const referenceCount = (normalized.references || []).length + (normalized.referenceImages || []).length + Number(Boolean(normalized.firstFrameImage));
   if (!normalized.prompt && referenceCount === 0) errors.push("请输入提示词或添加参考素材。");
   if (normalized.prompt.length > 2000) errors.push("提示词不能超过 2000 个字符。");
@@ -129,11 +163,11 @@ export function validateVolcanoVideoInput(input = {}, referenceVideoDurations = 
   return errors;
 }
 
-export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstFrameDataUrl = "", referenceDataUrls = [], resolvedReferences = []) {
+export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstFrameDataUrl = "", referenceDataUrls = [], resolvedReferences = [], models = VOLCANO_VIDEO_MODELS) {
   const normalized = normalizeVolcanoVideoInput(input);
-  const errors = validateVolcanoVideoInput(input);
+  const errors = validateVolcanoVideoInput(input, null, models);
   if (errors.length) throw new Error(errors[0]);
-  const apiModelId = VOLCANO_VIDEO_MODELS[normalized.model].apiModelId;
+  const apiModelId = models[normalized.model].apiModelId;
   if (normalized.firstFrameImage && !firstFrameDataUrl) throw new Error("首帧图片暂时不可用，请重新上传后再试。");
   if (firstFrameDataUrl && !/^data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(firstFrameDataUrl)) {
     throw new Error("首帧图片数据无效，请重新上传后再试。");
@@ -168,7 +202,7 @@ export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstF
 
 export function volcanoVideoStatus(status) {
   if (status === "queued") return "queued";
-  if (status === "succeeded") return "done";
+  if (status === "succeeded" || status === "completed") return "done";
   if (status === "failed" || status === "expired") return "error";
   if (status === "cancelled") return "cancelled";
   return "running";
@@ -188,6 +222,10 @@ export function createVolcanoVideoClient({
   if (typeof fetchImpl !== "function") throw new Error("当前运行环境不支持 HTTP 请求。");
   const base = endpoint.toString().replace(/\/$/, "");
 
+  function redactKey(value) {
+    return typeof value === "string" ? value.replaceAll(key, "[redacted]") : value;
+  }
+
   async function request(path, { method = "GET", body } = {}) {
     const response = await fetchImpl(`${base}${TASKS_PATH}${path}`, {
       method,
@@ -196,6 +234,9 @@ export function createVolcanoVideoClient({
       signal: AbortSignal.timeout(timeoutMs),
     });
     const payload = await response.json().catch(() => ({}));
+    if (typeof payload?.message === "string") payload.message = redactKey(payload.message);
+    if (typeof payload?.error?.message === "string") payload.error.message = redactKey(payload.error.message);
+    if (typeof payload?.error?.code === "string") payload.error.code = redactKey(payload.error.code);
     if (!response.ok) {
       const error = new Error(payload?.error?.message || payload?.message || `火山方舟视频请求失败（HTTP ${response.status}）。`);
       error.statusCode = response.status;

@@ -48,10 +48,16 @@ export interface VolcanoVideoTask {
 
 export interface VolcanoVideoCapabilities {
   configured: boolean;
+  configurationMessage?: string;
   models: Array<{ id: VolcanoVideoModelId; label: string; minDuration: number; maxDuration: number; maxImages: number; maxVideos: number; maxAudios: number; maxReferenceVideoDuration?: number; maxTotalReferenceVideoDuration?: number; resolutions: string[] }>;
   unavailableModels?: string[];
   ratios: string[];
   resolutions: string[];
+}
+
+export interface VolcanoVideoKeyAssignments {
+  slots: Array<{ id: string; status: "ready" | "missing" | "duplicate"; accountId: string | null }>;
+  accounts: Array<{ accountId: string; username: string }>;
 }
 
 export interface VideoTemplate {
@@ -75,6 +81,14 @@ async function request(path: string, init?: RequestInit) {
 
 export async function loadVolcanoVideoCapabilities(): Promise<VolcanoVideoCapabilities> {
   return (await request("/workbench/volcano-video/capabilities")).capabilities;
+}
+
+export async function loadVolcanoVideoKeys(): Promise<VolcanoVideoKeyAssignments> {
+  return request("/admin/volcano-video/keys");
+}
+
+export async function saveVolcanoVideoKey(id: string, accountId: string | null): Promise<VolcanoVideoKeyAssignments> {
+  return request("/admin/volcano-video/keys", { method: "PATCH", body: JSON.stringify({ id, accountId }) });
 }
 
 export async function loadVolcanoVideoTasks(): Promise<VolcanoVideoTask[]> {

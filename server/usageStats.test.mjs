@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeUsageRange, summarizeUsage } from "./usageStats.mjs";
+import { normalizeUsageModule, normalizeUsageRange, summarizeUsage } from "./usageStats.mjs";
 
 test("summarizes active zero-usage accounts and retains deleted-account ledger rows", () => {
   const summary = summarizeUsage({
@@ -128,4 +128,42 @@ test("aggregates provider token usage on the task date in Beijing time", () => {
   assert.equal(summary.timeSeries[0].providerTokens, 420);
   assert.equal(summary.accounts[0].models[0].providerTokens, 420);
   assert.equal(summary.totals.amountUsd, 0);
+});
+
+test("filters official video usage and returns time buckets for every account", () => {
+  const summary = summarizeUsage({
+    trackingStartedAt: "2026-12-01T00:00:00.000Z",
+    range: { from: "2026-12-01", to: "2026-12-02", groupBy: "day" },
+    module: "official-video",
+    users: [
+      { accountId: "account-alice", username: "alice", role: "user" },
+      { accountId: "account-bob", username: "bob", role: "user" },
+    ],
+    entries: [
+      { owner: "alice", accountId: "account-alice", kind: "video", provider: "volcano-official", modelId: "doubao-seedance-2.5", createdAt: "2026-12-01T02:00:00.000Z", status: "done", providerTokens: 120, billingRecords: [], billingSync: { status: "complete" } },
+      { owner: "alice", accountId: "account-alice", kind: "video", provider: "volcano-official", modelId: "doubao-seedance-2.0-mini", createdAt: "2026-12-02T02:00:00.000Z", status: "error", providerTokens: 30, billingRecords: [], billingSync: { status: "complete" } },
+      { owner: "alice", accountId: "account-alice", kind: "image", provider: "wavespeed", modelId: "image-2", createdAt: "2026-12-02T04:00:00.000Z", status: "done", providerTokens: 9000, billingRecords: [], billingSync: { status: "complete" } },
+      { owner: "bob", accountId: "account-bob", kind: "video", provider: "volcano-official", modelId: "doubao-seedance-2.5-flash", createdAt: "2026-12-02T05:00:00.000Z", status: "done", providerTokens: 80, billingRecords: [], billingSync: { status: "complete" } },
+    ],
+  });
+
+  assert.equal(summary.module, "official-video");
+  assert.equal(summary.totals.providerTokens, 230);
+  const alice = summary.accounts.find((account) => account.username === "alice");
+  const bob = summary.accounts.find((account) => account.username === "bob");
+  assert.equal(alice.providerTokens, 150);
+  assert.equal(bob.providerTokens, 80);
+  assert.deepEqual(alice.timeSeries.map(({ key, taskCount, providerTokens }) => ({ key, taskCount, providerTokens })), [
+    { key: "2026-12-01", taskCount: 1, providerTokens: 120 },
+    { key: "2026-12-02", taskCount: 1, providerTokens: 30 },
+  ]);
+  assert.deepEqual(bob.timeSeries.map(({ key, taskCount, providerTokens }) => ({ key, taskCount, providerTokens })), [
+    { key: "2026-12-01", taskCount: 0, providerTokens: 0 },
+    { key: "2026-12-02", taskCount: 1, providerTokens: 80 },
+  ]);
+  assert.deepEqual(alice.models.map((model) => model.modelId), ["doubao-seedance-2.5", "doubao-seedance-2.0-mini"]);
+});
+
+test("rejects unsupported usage module filters", () => {
+  assert.throws(() => normalizeUsageModule("not-a-module"), /模块筛选无效/);
 });

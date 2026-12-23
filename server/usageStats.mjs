@@ -73,6 +73,12 @@ export function normalizeUsageRange(query = {}) {
   return { from, to, groupBy };
 }
 
+export function normalizeUsageModule(value = "all") {
+  const module = String(value || "all").trim();
+  if (!["all", "official-video"].includes(module)) throw new Error("模块筛选无效。");
+  return module;
+}
+
 function emptyAccount(accountId, username, status, role = null) {
   return {
     accountId,
@@ -136,17 +142,23 @@ function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
   if (entry.billingSync?.status === "failed") model.billingFailedCount += 1;
 }
 
-export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pendingSyncCount = 0, users = [], entries = [], range = null }) {
+export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pendingSyncCount = 0, users = [], entries = [], range = null, module = "all" }) {
+  const normalizedModule = normalizeUsageModule(module);
   const accounts = new Map();
+  const timeBuckets = buildTimeBuckets(range);
   for (const user of users) {
     const username = String(user?.username || "");
     if (!username) continue;
     const accountId = String(user?.accountId || legacyAccountId(username));
-    accounts.set(accountId, emptyAccount(accountId, username, "active", user.role || null));
+    const account = emptyAccount(accountId, username, "active", user.role || null);
+    if (range) account.timeSeries = [...timeBuckets.values()].map(({ key, label }) => ({ key, label, taskCount: 0, providerTokens: 0 }));
+    accounts.set(accountId, account);
   }
 
-  const timeBuckets = buildTimeBuckets(range);
-  for (const entry of entries) {
+  const scopedEntries = normalizedModule === "official-video"
+    ? entries.filter((entry) => entry?.provider === "volcano-official")
+    : entries;
+  for (const entry of scopedEntries) {
     const username = String(entry?.owner || "");
     if (!username) continue;
     const taskKey = dateKey(entry.createdAt);
@@ -154,7 +166,11 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
     const billingRecords = range ? billingRecordsInRange(entry, range) : entry.billingRecords;
     if (range && !taskInRange && billingRecords.length === 0) continue;
     const accountId = String(entry?.accountId || legacyAccountId(username));
-    if (!accounts.has(accountId)) accounts.set(accountId, emptyAccount(accountId, username, "deleted"));
+    if (!accounts.has(accountId)) {
+      const account = emptyAccount(accountId, username, "deleted");
+      if (range) account.timeSeries = [...timeBuckets.values()].map(({ key, label }) => ({ key, label, taskCount: 0, providerTokens: 0 }));
+      accounts.set(accountId, account);
+    }
     const amountUsd = range
       ? billingRecords.reduce((sum, record) => sum + (Number(record.price) || 0), 0) || (!entry.billingRecords?.length && taskInRange ? Number(entry.amountUsd) || 0 : 0)
       : Number(entry.amountUsd) || 0;
@@ -162,7 +178,13 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
 
     if (range) {
       if (taskInRange) {
-        const bucket = timeBuckets.get(bucketKey(taskKey, range.groupBy));
+        const key = bucketKey(taskKey, range.groupBy);
+        const bucket = timeBuckets.get(key);
+        const accountBucket = accounts.get(accountId).timeSeries.find((item) => item.key === key);
+        if (accountBucket) {
+          accountBucket.taskCount += 1;
+          accountBucket.providerTokens += Math.max(0, Number(entry.providerTokens) || 0);
+        }
         if (bucket) {
           bucket.taskCount += 1;
           if (entry.kind === "image") bucket.imageTaskCount += 1;
@@ -200,6 +222,7 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
   }
 
   const result = {
+    module: normalizedModule,
     trackingStartedAt,
     lastSyncedAt,
     pendingSyncCount: Math.max(0, Number(pendingSyncCount) || 0),

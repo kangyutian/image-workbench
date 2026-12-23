@@ -182,14 +182,21 @@ export function purgeExpiredStagedUploads({
 
 export function publicTask(task) {
   const clone = JSON.parse(JSON.stringify(task));
-    for (const key of ["owner", "accountId", "predictionId", "predictionIds", "predictionSettlements", "billingRecords", "amountUsd", "billingSync", "expectedPredictionCount", "providerTaskId", "providerResponse", "providerVideoUrl", "submissionStartedAt"]) delete clone[key];
+    for (const key of ["owner", "accountId", "predictionId", "predictionIds", "predictionSettlements", "billingRecords", "amountUsd", "billingSync", "expectedPredictionCount", "providerTaskId", "providerResponse", "providerVideoUrl", "submissionStartedAt", "volcanoCredential"]) delete clone[key];
   if (clone.input && typeof clone.input === "object") {
     delete clone.input.idempotencyKey;
     delete clone.input.requestFingerprint;
     if (clone.input.firstFrameImage) clone.input.firstFrameImage = publicImageMetadata(clone.input.firstFrameImage);
     if (Array.isArray(clone.input.referenceImages)) clone.input.referenceImages = clone.input.referenceImages.map(publicImageMetadata);
   }
-  if (clone.error === "fetch failed") clone.error = "WaveSpeedAI 上游网络连接暂时中断，请稍后重试。";
+  if (clone.error === "fetch failed" || (task.input?.provider === "volcano-official" && task.submissionUncertain && /^(?:getaddrinfo|connect|socket hang up)\b/i.test(clone.error || ""))) {
+    if (task.input?.provider === "volcano-official") {
+      const cme = task.volcanoCredential?.id === "cme" || task.volcanoCredential?.provider === "cme";
+      clone.error = `${cme ? "移动云 MoMA" : "火山视频"}上游网络连接中断。`;
+    } else {
+      clone.error = "WaveSpeedAI 上游网络连接暂时中断，请稍后重试。";
+    }
+  }
   if (Array.isArray(clone?.input?.images)) clone.input.images = clone.input.images.map(publicImageMetadata);
   return clone;
 }

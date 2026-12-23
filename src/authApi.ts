@@ -1,10 +1,13 @@
 export type WorkbenchRole = "admin" | "user";
 export type WorkbenchModule = "image" | "video" | "cutout" | "print" | "suite" | "remix" | "official-video" | "assets";
+export type UsageModuleFilter = "all" | "official-video";
 
 export interface WorkbenchUser {
   username: string;
   role: WorkbenchRole;
   volcanoVideoEnabled?: boolean;
+  volcanoAccountKeyConfigured?: boolean;
+  volcanoAccountKeyProvider?: "cme" | "ark";
   modules?: WorkbenchModule[];
   createdAt?: string;
   lastLoginAt?: string | null;
@@ -39,9 +42,11 @@ export interface UsageAccountSummary {
   billingPendingCount: number;
   billingFailedCount: number;
   models: UsageModelSummary[];
+  timeSeries?: Array<{ key: string; label: string; taskCount: number; providerTokens: number }>;
 }
 
 export interface UsageSummary {
+  module: UsageModuleFilter;
   trackingStartedAt: string;
   lastSyncedAt: string | null;
   pendingSyncCount: number;
@@ -102,8 +107,10 @@ export async function setUserModules(username: string, modules: WorkbenchModule[
   })).user;
 }
 
-export async function getUsageSummary(range?: { from: string; to: string; groupBy: "day" | "week" | "month" }): Promise<UsageSummary> {
-  const query = range ? `?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}&groupBy=${range.groupBy}` : "";
+export async function getUsageSummary(range?: { from: string; to: string; groupBy: "day" | "week" | "month" }, module: UsageModuleFilter = "all"): Promise<UsageSummary> {
+  const queryParts = [`module=${encodeURIComponent(module)}`];
+  if (range) queryParts.push(`from=${encodeURIComponent(range.from)}`, `to=${encodeURIComponent(range.to)}`, `groupBy=${range.groupBy}`);
+  const query = `?${queryParts.join("&")}`;
   return (await request(`/admin/usage${query}`)).usage as UsageSummary;
 }
 

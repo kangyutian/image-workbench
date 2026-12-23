@@ -2,16 +2,16 @@ import { volcanoVideoPayloadFor, volcanoVideoStatus } from "./volcanoVideo.mjs";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const AMBIGUOUS_SUBMISSION_WARNING = "Submission outcome is ambiguous because no provider task ID was saved. Do not retry blindly; check the provider for an existing task first.";
+const AMBIGUOUS_SUBMISSION_WARNING = "上游是否已接单还不确定。请先核对上游任务记录，以免重复生成和计费。";
 const PROVIDER_URL_WARNING = "The provider video URL expires in 24 hours; save it locally if you need it later.";
 
 function errorMessage(error, fallback) {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
-function hasHttpStatus(error) {
+function isSubmissionRejection(error) {
   const status = Number(error?.statusCode ?? error?.status);
-  return Number.isInteger(status) && status >= 100 && status <= 599;
+  return Number.isInteger(status) && status >= 400 && status < 500 && status !== 408;
 }
 
 function isLocallyCancelled(task) {
@@ -81,6 +81,7 @@ export async function runVolcanoVideoTask({
   safetyIdentifier,
   loadFirstFrameDataUrl = async () => "",
   resolveReferenceUrl = async (reference) => reference?.url || "",
+  payloadFor = volcanoVideoPayloadFor,
   pollIntervalMs = 10_000,
   maxRuntimeMs = 172_800_000,
   wait = delay,
@@ -107,7 +108,8 @@ export async function runVolcanoVideoTask({
   }
 
   let providerTaskId = localTask.providerTaskId;
-  let firstResponse = localTask.resumeAvailable ? localTask.providerResponse || null : null;
+  let queryImmediately = Boolean(providerTaskId && localTask.resumeAvailable);
+  let firstResponse = null;
   let firstResponseFallbackStatus = localTask.providerStatus || "running";
 
   if (!providerTaskId && localTask.submissionStartedAt) {
@@ -124,7 +126,7 @@ export async function runVolcanoVideoTask({
         : "";
       const referenceDataUrls = await Promise.all((localTask.input?.referenceImages || []).map(loadFirstFrameDataUrl));
       const resolvedReferences = await Promise.all((localTask.input?.references || []).map((reference) => resolveReferenceUrl(reference, localTask)));
-      payload = volcanoVideoPayloadFor(localTask.input, safetyIdentifier, firstFrameDataUrl, referenceDataUrls, resolvedReferences);
+      payload = payloadFor(localTask.input, safetyIdentifier, firstFrameDataUrl, referenceDataUrls, resolvedReferences);
     } catch (error) {
       await patch({ status: "error", error: errorMessage(error, "Invalid Seedance video input."), submissionUncertain: false });
       return makeReport(localTask);
@@ -140,7 +142,7 @@ export async function runVolcanoVideoTask({
     try {
       firstResponse = await client.createTask(payload);
     } catch (error) {
-      const uncertain = !hasHttpStatus(error);
+      const uncertain = !isSubmissionRejection(error);
       const statusCode = Number(error?.statusCode);
       const providerCode = String(error?.providerCode || "").trim();
       const diagnostic = [Number.isInteger(statusCode) && statusCode >= 100 ? `HTTP ${statusCode}` : "", providerCode].filter(Boolean).join(" · ");
@@ -175,7 +177,7 @@ export async function runVolcanoVideoTask({
       submissionUncertain: false,
     };
     if (localTask.status === "cancel_requested") submissionChanges.status = "cancelled";
-    else if (!cancelledAfterSubmit) submissionChanges.status = volcanoVideoStatus(String(fields.providerStatus).toLowerCase());
+    else if (!cancelledAfterSubmit) submissionChanges.status = volcanoVideoStatus(fields.providerStatus.toLowerCase()) === "queued" ? "queued" : "running";
     await patch(submissionChanges);
     if (cancelledAfterSubmit) return makeReport(localTask);
   }
@@ -200,7 +202,7 @@ export async function runVolcanoVideoTask({
     if (status === "done") {
       if (!videoUrl) {
         const error = "Seedance reported success but did not return a video URL.";
-        await patch({ status: "error", error, resumeAvailable: false, retryable: true });
+        await patch({ status: "error", error, resumeAvailable: true, retryable: false });
         return makeReport(localTask);
       }
 
@@ -252,15 +254,17 @@ export async function runVolcanoVideoTask({
       response = null;
     }
 
-    const remainingMs = startedAt + maxRuntime - Date.now();
-    if (remainingMs <= 0) return finishRuntimeLimit();
-
-    await wait(Math.min(pollInterval, remainingMs));
+    if (!queryImmediately) {
+      const remainingMs = startedAt + maxRuntime - Date.now();
+      if (remainingMs <= 0) return finishRuntimeLimit();
+      await wait(Math.min(pollInterval, remainingMs));
+      if (startedAt + maxRuntime - Date.now() <= 0) return finishRuntimeLimit();
+    }
+    queryImmediately = false;
     if (isLocallyCancelled(await refreshTask())) {
       if (localTask.status === "cancel_requested") await patch({ status: "cancelled" });
       return makeReport(localTask);
     }
-    if (startedAt + maxRuntime - Date.now() <= 0) return finishRuntimeLimit();
 
     try {
       response = await client.getTask(providerTaskId);
