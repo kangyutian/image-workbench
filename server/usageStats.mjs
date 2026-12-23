@@ -182,7 +182,18 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
     const amountUsd = range
       ? billingRecords.reduce((sum, record) => sum + (Number(record.price) || 0), 0) || (!entry.billingRecords?.length && taskInRange ? Number(entry.amountUsd) || 0 : 0)
       : Number(entry.amountUsd) || 0;
-    addEntryToBucket(accounts.get(accountId), { ...entry, amountUsd }, { includeTask: taskInRange });
+    const account = accounts.get(accountId);
+    addEntryToBucket(account, { ...entry, amountUsd }, { includeTask: taskInRange });
+    if (taskInRange && entry.taskId) {
+      const reason = entry.provider === "volcano-official"
+        ? entry.status === "done" && !entry.providerTokens ? "成功但用量未知"
+          : entry.status !== "done" && entry.providerTokens ? "用量待核" : ""
+        : ["failed","unresolved"].includes(entry.billingSync?.status) ? "账单未核实" : "";
+      if (reason) (account.exceptions ??= []).push({
+        taskId: entry.taskId, modelId: entry.modelId, createdAt: entry.createdAt, reason,
+        status: entry.status, tokens: entry.providerTokens || 0,
+      });
+    }
 
     if (range) {
       if (taskInRange) {

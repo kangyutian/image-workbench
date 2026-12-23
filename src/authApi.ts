@@ -49,6 +49,7 @@ export interface UsageAccountSummary {
   billingPendingCount: number;
   billingFailedCount: number;
   models: UsageModelSummary[];
+  exceptions?: Array<{taskId: string; modelId: string; createdAt: string; reason: string; status: string; tokens: number}>;
   timeSeries?: Array<{ key: string; label: string; taskCount: number; providerTokens: number; reviewTokens?: number; unknownTokenCount?: number }>;
 }
 

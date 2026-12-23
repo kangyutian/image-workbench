@@ -17,12 +17,20 @@ function billingItem(item, predictionIds) {
 export async function searchBillingRecords({ apiKey, predictionIds, fetchImpl = fetch, baseUrl = DEFAULT_BASE_URL }) {
   const ids = [...new Set((predictionIds || []).map((id) => String(id || "").trim()).filter(Boolean))];
   if (!apiKey || ids.length === 0) return [];
+  const batchSize = 10;
+  if (ids.length > batchSize) {
+    const batches = [];
+    for (let offset=0; offset<ids.length; offset+=batchSize) {
+      batches.push(...await searchBillingRecords({ apiKey, predictionIds:ids.slice(offset,offset+batchSize), fetchImpl, baseUrl }));
+    }
+    return batches;
+  }
   const wanted = new Set(ids);
   const records = new Map();
   const pageSize = 100;
   for (let page = 1; ; page += 1) {
     const response = await fetchImpl(`${baseUrl}/billings/search`, {
-      method: "POST",
+      method: "POST", signal: AbortSignal.timeout(30000), redirect: "error",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ billing_type: "deduct", prediction_uuids: ids, page, page_size: pageSize }),
     });

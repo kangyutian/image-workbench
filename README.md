@@ -28,6 +28,10 @@ npm.cmd run dev -- --port 5173
 http://127.0.0.1:5173
 ```
 
+## 运维
+
+请使用 Node.js 22.13+ 的 22.x 或 24.x 版本。火山视频 Key 由管理员逐个账号绑定，也可选择已绑定渠道。参见[发布、用量核对与备份恢复](docs/reliability-operations.md)。
+
 ## Codex 远程 MCP
 
 远程 MCP 接入说明见 [`docs/mcp.md`](docs/mcp.md)。

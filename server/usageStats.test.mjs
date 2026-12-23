@@ -170,3 +170,13 @@ test("filters official video usage and returns time buckets for every account", 
 test("rejects unsupported usage module filters", () => {
   assert.throws(() => normalizeUsageModule("not-a-module"), /模块筛选无效/);
 });
+
+test("exposes only local references for unresolved charges and uncertain video results", () => {
+  const usage=summarizeUsage({entries:[
+    {taskId:"x",owner:"alice",status:"done",modelId:"a",billingSync:{status:"unresolved"},createdAt:"2026-12-10T00:00:00Z",predictionIds:["private"]},
+    {taskId:"y",owner:"alice",provider:"volcano-official",status:"error",modelId:"b",providerTokens:10,createdAt:"2026-12-10T00:00:00Z"},
+  ]});
+  assert.deepEqual(usage.accounts[0].exceptions.map(e=>e.taskId),["x","y"]);
+  assert.equal(usage.totals.billingFailedCount,1);
+  assert.ok(!JSON.stringify(usage).includes("private"));
+});

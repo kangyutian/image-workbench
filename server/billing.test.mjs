@@ -66,3 +66,16 @@ test("treats an invalid successful billing response as a query failure", async (
     (error) => error instanceof Error && error.message === "WaveSpeed billing search returned an invalid response.",
   );
 });
+
+test("WaveSpeed billing never submits more than ten prediction UUIDs per search", async () => {
+  const batches = [];
+  const predictions=Array.from({length:23},(_,i)=>"id-"+i);
+  const records=await searchBillingRecords({apiKey:"test",predictionIds:[...predictions,"id-3"],fetchImpl:async (_,options)=>{
+    const {prediction_uuids:ids}=JSON.parse(options.body);
+    batches.push(ids.length);
+    if (ids.length>10) return Response.json({message:"at most 10 prediction UUIDs are allowed"},{status:400});
+    return Response.json({data:{total:ids.length,items:ids.map(uuid=>({billing_type:"deduct",uuid:"billing-"+uuid,prediction:{uuid},price:0.05}))}});
+  }});
+  assert.deepEqual(batches,[10,10,3]);
+  assert.deepEqual(records.map(r=>r.predictionId),predictions);
+});

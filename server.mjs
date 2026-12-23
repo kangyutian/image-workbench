@@ -2806,13 +2806,14 @@ async function handleModuleAccessUpdate(req, res) {
 
 function currentUsageSummary(range = null, module = "all") {
   const sync = usageSynchronizer.status();
+  const { trackingStartedAt, lastSyncedAt, entries } = usageLedger.snapshot();
   return {
     ...summarizeUsage({
-      trackingStartedAt: usageLedger.snapshot().trackingStartedAt,
-      lastSyncedAt: usageLedger.snapshot().lastSyncedAt,
+      trackingStartedAt,
+      lastSyncedAt,
       pendingSyncCount: sync.pendingSyncCount,
       users: usersWithMcpService(mcpConfig, usersStore().users),
-      entries: usageLedger.list(),
+      entries,
       range,
       module,
     }),
@@ -3672,4 +3673,20 @@ for (const task of taskStore.list().filter((item) => !item.suiteId)) {
 
 recoverSuites(taskStore, productSuiteStore, task => taskScheduler.enqueue(task));
 
-if (usageLedger.pendingCount() > 0) usageSynchronizer.enqueue();
+async function checkMigratedAccounts() {
+  let verified = 0, failed = 0;
+  for (const user of usersStore().users.filter(item => item.volcanoAccountKey)) {
+    try {
+      await volcanoBindings.update(user.username, { verify: true, accountId:user.accountId, expectedBindingId:user.volcanoBindingId });
+      verified++;
+    } catch { failed++; }
+  }
+  console.info("[maintenance] account verification", JSON.stringify({ verified, failed }));
+}
+
+if (process.env.WORKBENCH_CHECK_MIGRATION === "1") {
+  void checkMigratedAccounts().catch(() => console.warn("[maintenance] account verification unavailable"));
+  void usageSynchronizer.sync({ force:true })
+    .then(result => console.info("[maintenance] outstanding billing", result.pendingSyncCount))
+    .catch(() => console.warn("[maintenance] billing verification unavailable"));
+} else if (usageLedger.pendingCount() > 0) usageSynchronizer.enqueue();

@@ -165,6 +165,13 @@ function UsageAccountRow({ account, module }: { account: UsageAccountSummary; mo
         <span>{model.resultCount} 个结果</span>
         <strong>{module === "official-video" ? `${model.providerTokens.toLocaleString()} tokens` : formatUsageUsd(model.amountUsd)}</strong>
       </div>)}
+      {!!account.exceptions?.length && <div className="usage-token-series">
+        <strong>需核对的记录</strong>
+        {account.exceptions.map(item => <span key={item.taskId}>
+          {formatDate(item.createdAt)} · {item.modelId} · {item.status === "done" ? "成功" : "未完成"} · {item.reason}
+          {item.tokens ? " " + item.tokens.toLocaleString() + " tokens" : ""} · 任务编号 {item.taskId}
+        </span>)}
+      </div>}
       {account.timeSeries && <div className="usage-token-series">
         <strong>{module === "official-video" ? "火山视频用量明细" : "上游 token 用量明细"}</strong>
         {account.timeSeries.some((point) => point.taskCount > 0 || point.providerTokens > 0)
