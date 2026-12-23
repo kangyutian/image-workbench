@@ -58,8 +58,8 @@ import { canUseVolcanoVideo, isVolcanoVideoTask, isVolcanoVideoTaskInput, withVo
 import { canUseModule, moduleForTask, modulesForUser, validateModuleSelection } from "./server/modulePermissions.mjs";
 import { CME_VIDEO_API_BASE_URL, CME_VIDEO_MODELS, cmeVideoFetch, createVolcanoVideoClient, normalizeVolcanoVideoInput, validateVolcanoVideoInput, volcanoVideoStatus, volcanoVideoPayloadFor, VOLCANO_VIDEO_MODELS } from "./server/volcanoVideo.mjs";
 import { runVolcanoVideoTask } from "./server/volcanoVideoWorker.mjs";
-import { assignVolcanoVideoKey, describeVolcanoVideoKeys, keyForVolcanoTask, selectVolcanoVideoKey } from "./server/volcanoVideoCredentials.mjs";
-import { cleanVolcanoAccountKey, createVolcanoAccountKeyStore } from "./server/volcanoVideoAccountKeys.mjs";
+import { createVolcanoBindings } from "./server/volcanoVideoCredentials.mjs";
+import { createVolcanoAccountKeyStore } from "./server/volcanoVideoAccountKeys.mjs";
 import { createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
 import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } from "./server/assetLibrary.mjs";
 import { createSignedAssetUrl, verifySignedAssetToken } from "./server/assetAccess.mjs";
@@ -259,7 +259,7 @@ function clearSessionCookie(req) {
 }
 
 function publicUser(user) {
-  return { username: user.username, role: user.role, modules: modulesForUser(user), volcanoVideoEnabled: canUseVolcanoVideo(user), createdAt: user.createdAt, lastLoginAt: user.lastLoginAt || null };
+  return { username: user.username, accountId: user.accountId, role: user.role, modules: modulesForUser(user), volcanoVideoEnabled: canUseVolcanoVideo(user), createdAt: user.createdAt, lastLoginAt: user.lastLoginAt || null };
 }
 
 function migrateStoredAccountIds() {
@@ -2032,12 +2032,20 @@ function requireVolcanoVideoUser(req, res) {
   return user;
 }
 
-const scopedVolcanoEnvKeys = Array.from({ length: 5 }, (_, i) => `ARK_VIDEO_API_KEY_${i + 1}`);
+function busyVideoAccount(accountId) {
+  return taskStore.list().some(task => task.accountId === accountId && isVolcanoVideoTask(task) &&
+    (["queued", "running", "cancel_requested"].includes(task.status) ||
+      (task.resumeAvailable && task.volcanoCredential?.id === "account")));
+}
+
+const volcanoBindings = createVolcanoBindings({
+  read: () => usersStore().users, write: users => writeUsersStore({ users }),
+  keys: volcanoAccountKeyStore, busy: busyVideoAccount,
+});
+volcanoBindings.migrate();
 
 function isCmeVolcanoCredential(credential) {
-  return credential?.id === "cme"
-    || (credential?.id === "account" && credential.provider === "cme")
-    || (!credential && Boolean(process.env.CME_SEEDANCE_API_KEY?.trim()));
+  return credential?.provider === "cme";
 }
 
 function volcanoModelsForCredential(credential) {
@@ -2048,50 +2056,33 @@ function volcanoVideoClient(task) {
   const cme = isCmeVolcanoCredential(task.volcanoCredential);
   return createVolcanoVideoClient({
     apiKey: volcanoKeyForTask(task),
-    ...(cme ? { baseUrl: process.env.CME_SEEDANCE_API_BASE_URL || CME_VIDEO_API_BASE_URL, fetchImpl: cmeVideoFetch } : {}),
+    ...(cme ? { baseUrl: CME_VIDEO_API_BASE_URL, fetchImpl: cmeVideoFetch } : {}),
     timeoutMs: Number((cme ? process.env.CME_SEEDANCE_REQUEST_TIMEOUT_MS : process.env.ARK_VIDEO_REQUEST_TIMEOUT_MS) || 120_000),
   });
 }
 
 function volcanoKeyForTask(task) {
-  if (task.volcanoCredential?.id === "account") {
-    const owner = usersStore().users.find((user) => user.accountId === task.accountId);
-    return volcanoAccountKeyStore.open(task.accountId, owner?.volcanoAccountKey, task.volcanoCredential.version);
-  }
-  if (isCmeVolcanoCredential(task.volcanoCredential)) {
-    const key = process.env.CME_SEEDANCE_API_KEY?.trim();
-    if (!key) throw Object.assign(new Error("移动云 Seedance API Key 未配置。"), { statusCode: 503 });
-    return key;
-  }
-  return keyForVolcanoTask(process.env, task.volcanoCredential);
+  return volcanoBindings.forTask(task.accountId, task.volcanoCredential);
 }
 
-function volcanoKeyForAccount(accountId) {
-  const users = usersStore().users;
-  const account = users.find((user) => user.accountId === accountId);
-  if (!account?.volcanoAccountKey) {
-    if (account && account.volcanoVideoKeySlot === undefined && process.env.CME_SEEDANCE_API_KEY?.trim()
-      && !process.env.ARK_API_KEY?.trim() && !scopedVolcanoEnvKeys.some((name) => process.env[name]?.trim())) {
-      return { id: "cme" };
-    }
-    return selectVolcanoVideoKey(process.env, accountId, users);
-  }
-  volcanoAccountKeyStore.open(accountId, account.volcanoAccountKey);
-  return { id: "account", version: account.volcanoAccountKey.version, provider: account.volcanoAccountKeyProvider === "cme" ? "cme" : "ark" };
-}
+const volcanoKeyForAccount = volcanoBindings.select;
 
 function handleVolcanoVideoCapabilities(req, res) {
   const user = requireVolcanoVideoUser(req, res);
   if (!user) return;
   let configurationMessage = "";
-  let models = VOLCANO_VIDEO_MODELS;
+  let provider;
+  let models = {};
   try {
-    models = volcanoModelsForCredential(volcanoKeyForAccount(user.accountId));
+    const credential = volcanoKeyForAccount(user.accountId);
+    provider = credential.provider;
+    models = volcanoModelsForCredential(credential);
   } catch (error) {
     configurationMessage = error.message;
   }
   sendJson(res, 200, {
     capabilities: {
+      provider,
       configured: !configurationMessage,
       configurationMessage,
       models: Object.entries(models).filter(([, model]) => Boolean(model.apiModelId)).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration, maxImages: model.maxImages, maxVideos: model.maxVideos, maxAudios: model.maxAudios, maxReferenceVideoDuration: model.maxReferenceVideoDuration, maxTotalReferenceVideoDuration: model.maxTotalReferenceVideoDuration, resolutions: model.resolutions })),
@@ -2161,7 +2152,18 @@ async function handleVolcanoVideoTaskCreate(req, res) {
   try {
     const body = await readJsonBody(req);
     const normalized = normalizeVolcanoVideoInput(body);
-    if (normalized.referenceImages?.some(image => image.stagedPath)) throw Object.assign(new Error("请重新上传参考图片。"), { statusCode: 400 });
+    const idempotencyKey = String(body?.idempotencyKey || "").trim();
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(idempotencyKey)) throw Object.assign(new Error("提交编号无效，请刷新后重试。"), { statusCode: 400 });
+    const fingerprint = volcanoVideoFingerprint(normalized);
+    const existing = taskStore.list().find((task) => isVolcanoVideoTask(task)
+      && task.accountId === owner.accountId
+      && task.input?.idempotencyKey === idempotencyKey);
+    if (existing) {
+      if (existing.input.requestFingerprint !== fingerprint) throw Object.assign(new Error("该提交编号已用于另一组参数，请重新提交。"), { statusCode: 409 });
+      sendJson(res, 200, { task: publicTask(existing) });
+      return;
+    }
+    if (normalized.firstFrameImage?.stagedPath || normalized.referenceImages?.some(image => image.stagedPath)) throw Object.assign(new Error("请重新上传参考图片。"), { statusCode: 400 });
     const referenceVideoDurations = [];
     for (const reference of normalized.references || []) {
       if (!reference.assetId) {
@@ -2177,17 +2179,6 @@ async function handleVolcanoVideoTaskCreate(req, res) {
       }
       if (reference.type === "video") referenceVideoDurations.push(asset.durationSeconds);
     }
-    const idempotencyKey = String(body?.idempotencyKey || "").trim();
-    if (!/^[A-Za-z0-9_-]{16,80}$/.test(idempotencyKey)) throw Object.assign(new Error("提交编号无效，请刷新后重试。"), { statusCode: 400 });
-    const fingerprint = volcanoVideoFingerprint(normalized);
-    const existing = taskStore.list().find((task) => isVolcanoVideoTask(task)
-      && task.accountId === owner.accountId
-      && task.input?.idempotencyKey === idempotencyKey);
-    if (existing) {
-      if (existing.input.requestFingerprint !== fingerprint) throw Object.assign(new Error("该提交编号已用于另一组参数，请重新提交。"), { statusCode: 409 });
-      sendJson(res, 200, { task: publicTask(existing) });
-      return;
-    }
     const models = volcanoModelsForCredential(volcanoKeyForAccount(owner.accountId));
     const errors = validateVolcanoVideoInput(body, referenceVideoDurations, models);
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
@@ -2198,10 +2189,26 @@ async function handleVolcanoVideoTaskCreate(req, res) {
   }
 }
 
+function missingVideoReferences(task, owner) {
+  return [task.input.firstFrameImage, ...(task.input.referenceImages || [])].filter(Boolean)
+    .some(image => !image.stagedPath || !existsSync(join(stagedImagesRoot, image.stagedPath))) ||
+    (task.input.references || []).some(ref => ref.assetId && (!assetLibrary.get(ref.assetId, owner) || !existsSync(join(assetFilesRoot, ref.assetId))));
+}
+
+function publicVideoTask(task, owner) {
+  const result = publicTask(task);
+  result.missingReferences = missingVideoReferences(task, owner);
+  if (result.resumeAvailable) {
+    try { volcanoKeyForTask(task); }
+    catch (error) { result.resumeAvailable = false; result.retryable = false; result.warning = error.message; }
+  }
+  return result;
+}
+
 function handleVolcanoVideoTaskList(res, owner) {
   const tasks = taskStore.list().filter((task) => isVolcanoVideoTask(task) && ownsTask(task, owner))
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
-    .map(publicTask);
+    .map(task => publicVideoTask(task, owner));
   sendJson(res, 200, { tasks });
 }
 
@@ -2298,6 +2305,7 @@ async function handleVolcanoVideoTaskRetry(req, res, owner) {
   }
   if (task.submissionUncertain) return sendJson(res, 409, { message: "上游提交状态不确定，不能直接重试以免重复生成。" });
   if (task.retryable === false) return sendJson(res, 409, { message: "该任务无法安全重试，请新建一个任务。" });
+  if (missingVideoReferences(task, owner)) return sendJson(res, 409, { message: "原素材已过期或不可用，请重新选择素材。" });
   const existingRetry = taskStore.list().find((item) => item.retryOf === task.id && isVolcanoVideoTask(item) && ownsTask(item, owner));
   if (existingRetry) return sendJson(res, 200, { task: publicTask(existingRetry) });
   try {
@@ -2610,10 +2618,10 @@ function handleLogout(req, res) {
 function handleUsersList(req, res) {
   if (!requireAdmin(req, res)) return;
   res.setHeader("Cache-Control", "no-store");
-  const users = usersStore().users.map((user) => ({
-    ...publicUser(user),
-    volcanoAccountKeyConfigured: Boolean(user.volcanoAccountKey),
-    ...(user.volcanoAccountKey ? { volcanoAccountKeyProvider: user.volcanoAccountKeyProvider === "cme" ? "cme" : "ark" } : {}),
+  const users = volcanoBindings.describe().map(user => ({
+    ...publicUser(user), volcanoAccountKeyConfigured: user.volcanoAccountKeyConfigured,
+    volcanoAccountKeyProvider: user.volcanoAccountKeyProvider, volcanoBindingId: user.volcanoBindingId,
+    volcanoKeyVerifiedAt: user.volcanoKeyVerifiedAt,
   }));
   sendJson(res, 200, { users });
 }
@@ -2624,37 +2632,9 @@ async function handleVolcanoAccountKeySave(req, res) {
   try {
     const username = decodeURIComponent(req.url.match(/^\/admin\/users\/([^/?]+)\/volcano-api-key$/)?.[1] || "");
     const body = await readJsonBody(req);
-    const key = cleanVolcanoAccountKey(body?.apiKey);
-    const store = usersStore();
-    const target = store.users.find((user) => user.username === username);
-    if (!target) return sendJson(res, 404, { message: "用户不存在。" });
-    // Clients deployed before channel selection supplied Ark keys without a channel.
-    const oldProvider = target.volcanoAccountKeyProvider === "cme" ? "cme" : "ark";
-    const provider = body?.provider ?? oldProvider;
-    if (provider !== "cme" && provider !== "ark") return sendJson(res, 400, { message: "请选择移动云 MoMA 或火山方舟。" });
-    const sameKey = Boolean(target.volcanoAccountKey && key === volcanoAccountKeyStore.open(target.accountId, target.volcanoAccountKey));
-    if (sameKey && provider === oldProvider) {
-      return sendJson(res, 200, { configured: true });
-    }
-    if (target.volcanoAccountKey && taskStore.list().some((task) => task.accountId === target.accountId && isVolcanoVideoTask(task)
-      && task.volcanoCredential?.id === "account" && ["queued", "running", "cancel_requested"].includes(task.status))) {
-      return sendJson(res, 409, { message: "这个账号还有火山视频任务在运行，请等任务结束后再更换 Key。" });
-    }
-    const envKeys = ["ARK_API_KEY", "CME_SEEDANCE_API_KEY", ...scopedVolcanoEnvKeys];
-    const duplicate = envKeys.some((name) => process.env[name]?.trim() === key) || store.users.some((user) => user !== target
-      && user.volcanoAccountKey && volcanoAccountKeyStore.open(user.accountId, user.volcanoAccountKey) === key);
-    if (duplicate) return sendJson(res, 409, { message: "这个 Key 已被配置。请为该账号填写独立的 Key。" });
-    const updated = {
-      ...withVolcanoVideoAccess(target, true),
-      volcanoAccountKey: sameKey ? target.volcanoAccountKey : volcanoAccountKeyStore.seal(target.accountId, key),
-      volcanoAccountKeyProvider: provider,
-    };
-    store.users = store.users.map((user) => user === target ? updated : user);
-    writeUsersStore(store);
-    sendJson(res, 200, { configured: true });
+    sendJson(res, 200, await volcanoBindings.update(username, body));
   } catch (error) {
-    const status = Number(error?.statusCode || 500);
-    sendJson(res, status, { message: status < 500 ? error.message : "无法保存视频 API Key，请联系服务器管理员。" });
+    sendJson(res, error.statusCode || 500, { message: error.statusCode ? error.message : "无法保存视频 Key，请联系服务器管理员。" });
   }
 }
 
@@ -2678,7 +2658,9 @@ async function handleCreateUser(req, res) {
       sendJson(res, 409, { message: "That username already exists." });
       return;
     }
-    const user = { username, accountId: randomBytes(16).toString("hex"), passwordHash: hashPassword(password), role, volcanoVideoEnabled: role === "admin", createdAt: new Date().toISOString(), lastLoginAt: null };
+    const modules = body?.modules ?? [];
+    if (!validateModuleSelection(modules)) return sendJson(res, 400, { message: "请选择有效的模块。" });
+    const user = { username, accountId: randomBytes(16).toString("hex"), passwordHash: hashPassword(password), role, modules, volcanoVideoEnabled: role === "admin" || modules.includes("official-video"), createdAt: new Date().toISOString(), lastLoginAt: null };
     store.users.push(user);
     writeUsersStore(store);
     sendJson(res, 201, { user: publicUser(user) });
@@ -2706,6 +2688,7 @@ function handleDeleteUser(req, res) {
     sendJson(res, 400, { message: "At least one administrator must remain." });
     return;
   }
+  if (busyVideoAccount(target.accountId)) return sendJson(res, 409, { message: "该账号仍有视频任务在执行或等待恢复。" });
   store.users = store.users.filter((item) => item.username !== username);
   writeUsersStore(store);
   sendJson(res, 200, { ok: true });
@@ -2755,23 +2738,6 @@ async function handleModuleAccessUpdate(req, res) {
     sendJson(res, 200, { user: publicUser(updated) });
   } catch {
     sendJson(res, 400, { message: "无法更新模块权限。" });
-  }
-}
-
-async function handleVolcanoVideoKeys(req, res) {
-  if (!requireAdmin(req, res)) return;
-  res.setHeader("Cache-Control", "no-store");
-  try {
-    if (req.method === "PATCH") {
-      const body = await readJsonBody(req);
-      const store = usersStore();
-      store.users = assignVolcanoVideoKey(store.users, body?.id, body?.accountId);
-      writeUsersStore(store);
-    }
-    sendJson(res, 200, describeVolcanoVideoKeys(process.env, usersStore().users));
-  } catch (error) {
-    const status = Number(error?.statusCode || 400);
-    sendJson(res, status, { message: error?.statusCode ? error.message : "无法保存火山视频密钥分配。" });
   }
 }
 
@@ -3146,11 +3112,6 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
-  if (req.url === "/admin/volcano-video/keys" && ["GET", "PATCH"].includes(req.method)) {
-    void handleVolcanoVideoKeys(req, res);
-    return;
-  }
-
   if (req.url?.startsWith("/admin/users") && req.method === "GET") {
     handleUsersList(req, res);
     return;
@@ -3326,6 +3287,15 @@ const httpServer = createServer((req, res) => {
     if (req.method === "PATCH") { void handleVideoTemplateUpdate(req, res, id, user); return; }
     if (req.method === "DELETE") { try { videoTemplates.remove(id, user); sendJson(res, 200, { ok: true }); } catch (error) { sendJson(res, 400, { message: error instanceof Error ? error.message : "删除样片失败。" }); } return; }
     sendJson(res, 405, { message: "不支持的操作。" }); return;
+  }
+
+  const lookup = req.url?.match(/^\/workbench\/volcano-video\/submissions\/([A-Za-z0-9_-]{16,80})$/);
+  if (lookup && req.method === "GET") {
+    const user = requireVolcanoVideoUser(req, res);
+    if (!user) return;
+    const task = taskStore.list().find(item => isVolcanoVideoTask(item) && item.accountId === user.accountId && item.input.idempotencyKey === lookup[1]);
+    res.setHeader("Cache-Control", "no-store");
+    return task ? sendJson(res, 200, { task: publicVideoTask(task, user) }) : sendJson(res, 404, { message: "尚未找到这笔提交。" });
   }
 
   if (req.url === "/workbench/volcano-video/tasks" && req.method === "GET") {

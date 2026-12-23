@@ -1,40 +1,81 @@
-import assert from "node:assert/strict";
 import test from "node:test";
-import { publicTask } from "./imageUploads.mjs";
-import { assignVolcanoVideoKey, describeVolcanoVideoKeys, keyForVolcanoTask, selectVolcanoVideoKey } from "./volcanoVideoCredentials.mjs";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createVolcanoAccountKeyStore } from "./volcanoVideoAccountKeys.mjs";
+import { createVolcanoBindings, verifyVideoKey } from "./volcanoVideoCredentials.mjs";
 
-const env = { ARK_API_KEY: "shared-fixture", ARK_VIDEO_API_KEY_1: "first-fixture", ARK_VIDEO_API_KEY_2: "second-fixture" };
-const users = [
-  { accountId: "a", username: "alice", role: "user", modules: [] },
-  { accountId: "b", username: "bob", role: "user", modules: ["official-video"] },
-];
+const input = { apiKey: "fixture-test-token-001", provider: "cme" };
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "video-key-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let users = ["a", "b", "c"].map(accountId => ({ accountId, username: accountId, modules: [] }));
+  const options = {
+    read: () => users, write: value => { users = value; },
+    keys: createVolcanoAccountKeyStore(join(root, "master")),
+    busy: () => false, verify: async () => {},
+  };
+  return { ...createVolcanoBindings(options), options };
+}
 
-test("binds separate keys to account IDs and exposes only slots and status", () => {
-  const assigned = assignVolcanoVideoKey(assignVolcanoVideoKey(users, "1", "a"), "2", "b");
-  assert.deepEqual(assigned[0].modules, ["official-video"]);
-  assert.equal(keyForVolcanoTask(env, selectVolcanoVideoKey(env, "a", assigned)), env.ARK_VIDEO_API_KEY_1);
-  assert.equal(keyForVolcanoTask(env, selectVolcanoVideoKey(env, "b", assigned)), env.ARK_VIDEO_API_KEY_2);
-  assert.throws(() => assignVolcanoVideoKey(assigned, "3", "a"), /已绑定/);
-  assert.throws(() => assignVolcanoVideoKey(assigned, "1", "b"), /已绑定|已分配/);
-  assert.throws(() => selectVolcanoVideoKey(env, "recreated-account", assigned), /尚未分配/);
-  assert.equal(keyForVolcanoTask(env, selectVolcanoVideoKey(env, "b", assignVolcanoVideoKey(users, "1", "a"))), env.ARK_API_KEY);
-  assert.throws(() => selectVolcanoVideoKey(env, "a", assignVolcanoVideoKey(assigned, "1", null)), /尚未分配/);
-  const summary = describeVolcanoVideoKeys(env, assigned);
-  assert.equal(summary.slots.length, 5);
-  assert.deepEqual(summary.slots[0], { id: "1", status: "ready", accountId: "a" });
-  assert.doesNotMatch(JSON.stringify(summary), /fixture/);
+test("account bindings are explicit, may reuse a key and never grant access", async t => {
+  const b = fixture(t);
+  assert.throws(() => b.select("a"), /未绑定/);
+  await b.update("a", input);
+  const [first] = b.describe();
+  await b.update("b", { bindingId: first.volcanoBindingId });
+  await b.update("c", input);
+  assert.ok(first.volcanoBindingId);
+  for (const user of b.describe()) {
+    assert.equal(user.volcanoBindingId, first.volcanoBindingId);
+    assert.ok(user.volcanoKeyVerifiedAt);
+    assert.deepEqual(user.modules, []);
+    assert.equal(b.forTask(user.accountId, b.select(user.accountId)), input.apiKey);
+  }
+  const [a, other] = b.options.read();
+  assert.notEqual(a.volcanoAccountKey.version, other.volcanoAccountKey.version);
+  assert.ok(!JSON.stringify(b.options.read()).includes(input.apiKey));
+  assert.throws(() => b.forTask("b", b.select("a")));
+  assert.throws(() => b.forTask("a", { id:"shared" }));
+  const pinned = b.select("a");
+  await b.update("a", { unbind: true });
+  assert.throws(() => b.select("a"));
+  assert.throws(() => b.forTask("a", pinned));
+  assert.equal(b.forTask("b", b.select("b")), input.apiKey);
 });
 
-test("keeps the original key for an old task and rejects a changed or duplicate key for production", () => {
-  const assigned = assignVolcanoVideoKey(users, "1", "a");
-  const credential = selectVolcanoVideoKey(env, "a", assigned);
-  const reassigned = assignVolcanoVideoKey(assignVolcanoVideoKey(assigned, "1", null), "2", "a");
-  assert.equal(keyForVolcanoTask(env, credential), env.ARK_VIDEO_API_KEY_1);
-  assert.equal(keyForVolcanoTask(env, selectVolcanoVideoKey(env, "a", reassigned)), env.ARK_VIDEO_API_KEY_2);
-  assert.throws(() => keyForVolcanoTask({ ...env, ARK_VIDEO_API_KEY_1: "rotated" }, credential), /原密钥/);
-  assert.throws(() => selectVolcanoVideoKey({ ...env, ARK_VIDEO_API_KEY_2: env.ARK_VIDEO_API_KEY_1 }, "a", assigned), /重复/);
-  assert.throws(() => selectVolcanoVideoKey({ ARK_API_KEY: "shared-fixture" }, "a", assigned), /尚未配置/);
-  assert.equal(keyForVolcanoTask(env, undefined), env.ARK_API_KEY);
-  assert.equal(keyForVolcanoTask(env, selectVolcanoVideoKey({ ARK_API_KEY: env.ARK_API_KEY }, "a", users)), env.ARK_API_KEY);
-  assert.equal(publicTask({ input: {}, volcanoCredential: credential }).volcanoCredential, undefined);
+test("preserve legacy account version, refuse stale, busy, cross-channel or failed replacement", async t => {
+  const { options } = fixture(t);
+  const user = options.read()[0];
+  user.volcanoAccountKey = options.keys.seal("a", input.apiKey);
+  user.volcanoAccountKeyProvider = "cme";
+  const b = createVolcanoBindings(options);
+  b.migrate();
+  const saved = b.select("a");
+  assert.equal(saved.version, user.volcanoAccountKey.version);
+  await b.update("a", { verify: true });
+  await assert.rejects(b.update("b", { ...input, provider:"ark" }), /渠道/);
+  await assert.rejects(createVolcanoBindings({...options,busy:()=>true}).update("a", { unbind:true }), /任务/);
+  await assert.rejects(createVolcanoBindings({...options,verify:async()=>{throw Error("reject")}}).update("a", { ...input, apiKey:"different-fixture-123" }));
+  assert.deepEqual(saved, b.select("a"));
+  const concurrent = createVolcanoBindings({...options,verify:()=>b.update("a",{unbind:true})});
+  await assert.rejects(concurrent.update("a", input), /变化/);
+  assert.throws(() => b.select("a"));
+});
+
+test("verification reads only a single page, rejects non-list or denied without leaking upstream errors", async () => {
+  for (const provider of ["cme","ark"]) {
+    let invoked = 0;
+    await verifyVideoKey(input.apiKey, provider, async (url, options) => {
+      invoked++;
+      assert.equal(options.method,"GET");
+      assert.equal(new URL(url).hostname,provider === "cme" ? "zhenze-huhehaote.cmecloud.cn" : "ark.cn-beijing.volces.com");
+      assert.ok(url.endsWith("/tasks?page_size=1"));
+      return Response.json({ items: [] });
+    });
+    assert.equal(invoked,1);
+    await assert.rejects(verifyVideoKey(input.apiKey, provider, async () => Response.json({message:input.apiKey},{status:403})), e=>e.message.includes("403")&&!e.message.includes(input.apiKey));
+    await assert.rejects(verifyVideoKey(input.apiKey, provider, async () => Response.json({})));
+  }
 });
