@@ -26,12 +26,9 @@ export class VideoRemixStore {
 
   read() {
     if (!existsSync(this.file)) return [];
-    try {
-      const parsed = JSON.parse(readFileSync(this.file, "utf8"));
-      return Array.isArray(parsed?.projects) ? parsed.projects : [];
-    } catch {
-      return [];
-    }
+    const parsed = JSON.parse(readFileSync(this.file, "utf8"));
+    if (!Array.isArray(parsed?.projects) || parsed.projects.some(row=>!row?.id)) throw new Error("Invalid projects store");
+    return parsed.projects;
   }
 
   write() {

@@ -167,34 +167,46 @@ function settlementsForIds(ids, existing = {}, billingSync = {}, billingRecords 
 }
 
 export class UsageLedger {
-  constructor({ file, startAt, now = () => new Date() }) {
+  constructor({ file, database, startAt, now = () => new Date() }) {
     this.file = file;
     this.now = now;
     this.startAt = iso(startAt || now());
-    this.state = this.read();
+    if (database) {
+      this.rows = database.collection("usage", "taskId", () => {
+        const { entries, trackingStartedAt, lastSyncedAt } = this.read();
+        return { items: entries, meta: { trackingStartedAt, lastSyncedAt } };
+      });
+      this.state = this.loadDatabase();
+    } else {
+      this.state = this.read();
+      if (!existsSync(file) || this.needsMigration) this.write();
+    }
+  }
+
+  loadDatabase() {
+    return normalizeState({ ...this.rows.metadata(), entries: this.rows.list() }, this.startAt).state;
   }
 
   read() {
-    if (existsSync(this.file)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.file, "utf8"));
-        if (Array.isArray(parsed?.entries) && parsed.trackingStartedAt) {
-          const normalized = normalizeState(parsed, this.startAt);
-          this.state = normalized.state;
-          if (normalized.changed) this.write();
-          return this.state;
-        }
-      } catch {
-        // Recreate a valid privacy-minimal ledger below.
-      }
+    if (!existsSync(this.file)) return { version: 2, trackingStartedAt: this.startAt, lastSyncedAt:null, billingRecordUuids:{}, entries:[] };
+    const parsed = JSON.parse(readFileSync(this.file, "utf8"));
+    if (!Array.isArray(parsed?.entries) || !Number.isFinite(Date.parse(parsed.trackingStartedAt)) ||
+        parsed.entries.some(row => !row?.taskId || !row.owner) ||
+        new Set(parsed.entries.map(row => row.taskId)).size !== parsed.entries.length) {
+      throw new Error("用量账本格式异常，已停止写入。");
     }
-    const state = { version: 2, trackingStartedAt: this.startAt, lastSyncedAt: null, billingRecordUuids: {}, entries: [] };
-    this.state = state;
-    this.write();
-    return state;
+    const normalized = normalizeState(parsed, this.startAt);
+    this.needsMigration = normalized.changed;
+    return normalized.state;
   }
 
-  write() {
+  write(items = this.state.entries) {
+    if (this.rows) {
+      const { trackingStartedAt, lastSyncedAt } = this.state;
+      try { this.rows.write(items, { trackingStartedAt, lastSyncedAt }); }
+      catch (error) { this.state = this.loadDatabase(); throw error; }
+      return;
+    }
     mkdirSync(dirname(this.file), { recursive: true });
     const temporary = `${this.file}.tmp`;
     writeFileSync(temporary, `${JSON.stringify(this.state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
@@ -243,7 +255,7 @@ export class UsageLedger {
 
     if (existing) Object.assign(existing, next);
     else this.state.entries.push(next);
-    this.write();
+    this.write([next]);
     return clone(next);
   }
 
@@ -322,7 +334,7 @@ export class UsageLedger {
       syncedAt: attemptedAtIso,
     };
     this.state.lastSyncedAt = attemptedAtIso;
-    this.write();
+    this.write([entry]);
     return clone(entry);
   }
 
@@ -334,8 +346,44 @@ export class UsageLedger {
       entry.billingSync.status = aggregateStatus(entry.predictionIds, entry.predictionSettlements);
     }
     if (changes.syncedAt) this.state.lastSyncedAt = changes.syncedAt;
-    this.write();
+    this.write([entry]);
     return clone(entry);
+  }
+
+  repairVideoUsage(tasks, { dryRun = false } = {}) {
+    const entries = new Map(this.state.entries.map(entry => [entry.taskId,entry]));
+    const seen = new Set();
+    const patches = [];
+    const report = { updated:0, addedTokens:0, reviewTokens:0, unknown:0 };
+    for (const task of tasks) {
+      if (task.input?.provider !== "volcano-official") continue;
+      const entry = entries.get(task.id);
+      if (!entry && Date.parse(task.createdAt) < Date.parse(this.state.trackingStartedAt)) continue;
+      if (!entry || !task.accountId || entry.accountId !== task.accountId || entry.provider !== task.input.provider) {
+        throw new Error("任务与账本账号不一致，请先核对。");
+      }
+      if (task.providerTaskId) {
+        if (seen.has(task.providerTaskId)) throw new Error("上游任务 ID 重复，请先核对。");
+        seen.add(task.providerTaskId);
+      }
+      const tokens = Number(task.providerUsage?.total_tokens);
+      if (!task.providerTaskId || !Number.isSafeInteger(tokens) || tokens <= 0) {
+        if (task.status === "done" && !entry.providerTokens) report.unknown++;
+        continue;
+      }
+      if (entry.providerTokens && entry.providerTokens !== tokens) throw new Error("任务与账本 token 数量冲突。");
+      if (!entry.providerTokens || entry.status !== task.status) {
+        patches.push({ ...entry, status:task.status, providerTokens:tokens });
+        if (task.status === "done") report.addedTokens += tokens - entry.providerTokens;
+        else report.reviewTokens += tokens;
+      }
+    }
+    report.updated = patches.length;
+    if (!dryRun && patches.length) {
+      for (const patch of patches) Object.assign(entries.get(patch.taskId),patch);
+      this.write(patches);
+    }
+    return report;
   }
 
   migrateAccountIds(resolveAccountId) {

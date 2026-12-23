@@ -14,12 +14,9 @@ export class ProductSuitePromptSetStore {
 
   read() {
     if (!existsSync(this.file)) return [];
-    try {
-      const parsed = JSON.parse(readFileSync(this.file, "utf8"));
-      return Array.isArray(parsed?.promptSets) ? parsed.promptSets : [];
-    } catch {
-      return [];
-    }
+    const parsed = JSON.parse(readFileSync(this.file, "utf8"));
+    if (!Array.isArray(parsed?.promptSets) || parsed.promptSets.some(row=>!row?.id)) throw new Error("Invalid promptSets store");
+    return parsed.promptSets;
   }
 
   write() {

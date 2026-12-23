@@ -29,15 +29,11 @@ export class ProductSuiteStore {
 
   read() {
     if (!existsSync(this.file)) return [];
-    try {
-      const parsed = JSON.parse(readFileSync(this.file, "utf8"));
-      const suites = Array.isArray(parsed?.suites) ? parsed.suites : [];
-      const sanitized = suites.map(sanitizeSuite);
-      this.needsMigration = JSON.stringify(suites) !== JSON.stringify(sanitized);
-      return sanitized;
-    } catch {
-      return [];
-    }
+    const parsed = JSON.parse(readFileSync(this.file, "utf8"));
+    if (!Array.isArray(parsed?.suites) || parsed.suites.some(row=>!row?.id)) throw new Error("Invalid suites store");
+    const sanitized = parsed.suites.map(sanitizeSuite);
+    this.needsMigration = JSON.stringify(parsed.suites) !== JSON.stringify(sanitized);
+    return sanitized;
   }
 
   write() {

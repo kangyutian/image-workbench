@@ -99,6 +99,14 @@ function emptyAccount(accountId, username, status, role = null) {
   };
 }
 
+function addProviderUsage(bucket, entry) {
+  const tokens = Math.max(0, Number(entry.providerTokens) || 0);
+  if (entry.provider !== "volcano-official" || entry.status === "done") bucket.providerTokens += tokens;
+  if (entry.provider !== "volcano-official") return;
+  if (entry.status === "done" && !tokens) bucket.unknownTokenCount = (bucket.unknownTokenCount || 0) + 1;
+  if (entry.status !== "done" && tokens) bucket.reviewTokens = (bucket.reviewTokens || 0) + tokens;
+}
+
 function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
   if (includeTask) {
     bucket.taskCount += 1;
@@ -107,11 +115,11 @@ function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
     if (entry.status === "done") bucket.successCount += 1;
     if (entry.status === "error" || entry.status === "cancelled") bucket.failureCount += 1;
     bucket.resultCount += Math.max(0, Number(entry.resultCount) || 0);
-    bucket.providerTokens += Math.max(0, Number(entry.providerTokens) || 0);
+    addProviderUsage(bucket, entry);
   }
   bucket.amountUsd = roundMoney(bucket.amountUsd + (Number(entry.amountUsd) || 0));
   if (entry.billingSync?.status === "pending") bucket.billingPendingCount += 1;
-  if (entry.billingSync?.status === "failed") bucket.billingFailedCount += 1;
+  if (["failed", "unresolved"].includes(entry.billingSync?.status)) bucket.billingFailedCount += 1;
 
   const modelKey = `${entry.kind}:${entry.modelId || "unknown"}`;
   let model = bucket.models.find((item) => `${item.kind}:${item.modelId}` === modelKey);
@@ -135,11 +143,11 @@ function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
     if (entry.status === "done") model.successCount += 1;
     if (entry.status === "error" || entry.status === "cancelled") model.failureCount += 1;
     model.resultCount += Math.max(0, Number(entry.resultCount) || 0);
-    model.providerTokens += Math.max(0, Number(entry.providerTokens) || 0);
+    addProviderUsage(model, entry);
   }
   model.amountUsd = roundMoney(model.amountUsd + (Number(entry.amountUsd) || 0));
   if (entry.billingSync?.status === "pending") model.billingPendingCount += 1;
-  if (entry.billingSync?.status === "failed") model.billingFailedCount += 1;
+  if (["failed", "unresolved"].includes(entry.billingSync?.status)) model.billingFailedCount += 1;
 }
 
 export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pendingSyncCount = 0, users = [], entries = [], range = null, module = "all" }) {
@@ -183,7 +191,7 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
         const accountBucket = accounts.get(accountId).timeSeries.find((item) => item.key === key);
         if (accountBucket) {
           accountBucket.taskCount += 1;
-          accountBucket.providerTokens += Math.max(0, Number(entry.providerTokens) || 0);
+          addProviderUsage(accountBucket, entry);
         }
         if (bucket) {
           bucket.taskCount += 1;
@@ -192,7 +200,7 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
           if (entry.status === "done") bucket.successCount += 1;
           if (entry.status === "error" || entry.status === "cancelled") bucket.failureCount += 1;
           bucket.resultCount += Math.max(0, Number(entry.resultCount) || 0);
-          bucket.providerTokens += Math.max(0, Number(entry.providerTokens) || 0);
+          addProviderUsage(bucket, entry);
         }
       }
       if (billingRecords.length > 0) {
@@ -218,6 +226,9 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
     totals.failureCount += account.failureCount;
     totals.resultCount += account.resultCount;
     totals.providerTokens += account.providerTokens;
+    for (const field of ["reviewTokens","unknownTokenCount","billingPendingCount","billingFailedCount"]) {
+      totals[field] = (totals[field] || 0) + (account[field] || 0);
+    }
     totals.amountUsd = roundMoney(totals.amountUsd + account.amountUsd);
   }
 
@@ -234,6 +245,10 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
       failureCount: totals.failureCount,
       resultCount: totals.resultCount,
       providerTokens: totals.providerTokens,
+      reviewTokens: totals.reviewTokens || 0,
+      unknownTokenCount: totals.unknownTokenCount || 0,
+      billingPendingCount: totals.billingPendingCount,
+      billingFailedCount: totals.billingFailedCount,
       amountUsd: totals.amountUsd,
     },
     accounts: accountList,

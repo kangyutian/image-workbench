@@ -53,6 +53,7 @@ test("summarizes active zero-usage accounts and retains deleted-account ledger r
     failureCount: 1,
     resultCount: 3,
     providerTokens: 0,
+    reviewTokens: 0, unknownTokenCount: 0, billingPendingCount: 1, billingFailedCount: 0,
     amountUsd: 0.44,
   });
   assert.equal(summary.accounts.find((account) => account.username === "zero").taskCount, 0);
@@ -148,14 +149,16 @@ test("filters official video usage and returns time buckets for every account", 
   });
 
   assert.equal(summary.module, "official-video");
-  assert.equal(summary.totals.providerTokens, 230);
+  assert.equal(summary.totals.providerTokens, 200);
+  assert.equal(summary.totals.reviewTokens, 30);
   const alice = summary.accounts.find((account) => account.username === "alice");
   const bob = summary.accounts.find((account) => account.username === "bob");
-  assert.equal(alice.providerTokens, 150);
+  assert.equal(alice.providerTokens, 120);
+  assert.equal(alice.reviewTokens, 30);
   assert.equal(bob.providerTokens, 80);
   assert.deepEqual(alice.timeSeries.map(({ key, taskCount, providerTokens }) => ({ key, taskCount, providerTokens })), [
     { key: "2026-12-01", taskCount: 1, providerTokens: 120 },
-    { key: "2026-12-02", taskCount: 1, providerTokens: 30 },
+    { key: "2026-12-02", taskCount: 1, providerTokens: 0 },
   ]);
   assert.deepEqual(bob.timeSeries.map(({ key, taskCount, providerTokens }) => ({ key, taskCount, providerTokens })), [
     { key: "2026-12-01", taskCount: 0, providerTokens: 0 },

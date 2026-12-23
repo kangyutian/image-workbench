@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, feat/remote-mcp]
+    branches: [master, feat/remote-mcp, feat/video-workspace-expansion]
   pull_request:
     branches: [master]
 
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [20.x, 24.x]
+        node-version: [22.x, 24.x]
 
     steps:
       - name: Checkout

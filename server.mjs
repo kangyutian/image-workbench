@@ -1,3 +1,4 @@
+import { WorkbenchDatabase } from "./server/workbenchDatabase.mjs";
 import { createServer } from "node:http";
 import { open as openFile, unlink as unlinkFile } from "node:fs/promises";
 import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -97,7 +98,10 @@ const predictionRequests = new Map();
 
 loadLocalEnv();
 const mcpConfig = mcpConfigFromEnv();
-const taskStore = new TaskStore({ file: tasksFile });
+const databaseFile = resolve("data", "workbench.sqlite");
+const database = process.env.WORKBENCH_STORAGE === "sqlite" || existsSync(databaseFile) || existsSync(databaseFile + ".ready")
+  ? new WorkbenchDatabase(databaseFile) : null;
+const taskStore = new TaskStore({ file: tasksFile, database });
 const assetLibrary = new AssetLibrary({ file: resolve("data", "assets.json") });
 const videoTemplates = new VideoTemplateStore({ file: resolve("data", "video-templates.json") });
 const videoCanvases = new VideoCanvasStore({ file: resolve("data", "video-canvases.json") });
@@ -108,7 +112,7 @@ const videoRemixStore = new VideoRemixStore({ file: videoRemixesFile });
 const stagedUploadStore = new TaskStore({ file: stagedUploadsFile });
 const mcpUploadStore = new McpUploadStore({ file: mcpUploadsFile });
 const mcpIdempotencyStore = new McpIdempotencyStore({ file: mcpIdempotencyFile });
-const usageLedger = new UsageLedger({ file: usageLedgerFile });
+const usageLedger = new UsageLedger({ file: usageLedgerFile, database });
 const taskScheduler = new TaskScheduler({
   maxConcurrent: Number(process.env.WORKBENCH_MAX_CONCURRENT_GENERATIONS || 2),
   run: executeWorkbenchTask,
@@ -176,15 +180,13 @@ function usersStore() {
     return initial;
   }
 
-  try {
-    const parsed = JSON.parse(readFileSync(usersFile, "utf8"));
-    const normalized = ensureAccountIds(Array.isArray(parsed?.users) ? parsed.users : [], () => randomBytes(16).toString("hex"));
-    const store = { users: normalized.users };
-    if (normalized.changed) writeUsersStore(store);
-    return store;
-  } catch {
-    return { users: [] };
-  }
+  const parsed = JSON.parse(readFileSync(usersFile, "utf8"));
+  if (!Array.isArray(parsed?.users) || parsed.users.some(user => !user?.username || !user.passwordHash) ||
+      new Set(parsed.users.map(user => user.username)).size !== parsed.users.length) throw new Error("账号文件格式异常，已停止写入。");
+  const normalized = ensureAccountIds(parsed.users, () => randomBytes(16).toString("hex"));
+  const store = { users: normalized.users };
+  if (normalized.changed) writeUsersStore(store);
+  return store;
 }
 
 function writeUsersStore(store) {
@@ -272,6 +274,7 @@ function migrateStoredAccountIds() {
 }
 
 migrateStoredAccountIds();
+if (database) console.info("[usage] official video", usageLedger.repairVideoUsage(taskStore.list()));
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -1294,9 +1297,19 @@ function recordUsageTask(task, queueBilling = false) {
   if (queueBilling) usageSynchronizer.enqueue();
 }
 
+function persistTask(operation, queueBilling = false) {
+  const save = () => {
+    const task = operation();
+    recordUsageTask(task, queueBilling);
+    return task;
+  };
+  if (!database) return save();
+  try { return database.transaction(save); }
+  catch (error) { usageLedger.state = usageLedger.loadDatabase(); throw error; }
+}
+
 function patchTaskAndUsage(id, changes, queueBilling = false) {
-  const task = taskStore.patch(id, changes);
-  recordUsageTask(task, queueBilling);
+  const task = persistTask(() => taskStore.patch(id, changes), queueBilling);
   if (task && ["done", "error"].includes(task.status)) syncVideoRemixChildTask(id);
   return task;
 }
@@ -1436,9 +1449,7 @@ function createMcpOperationsFor(owner) {
 
 function createTaskAndUsage(input) {
   const owner = ownerIdentity(input.owner);
-  const task = taskStore.create({ ...input, owner: owner.username, accountId: owner.accountId });
-  recordUsageTask(task);
-  return task;
+  return persistTask(() => taskStore.create({ ...input, owner: owner.username, accountId: owner.accountId }));
 }
 
 function publicMediaUrl(media) {
@@ -2098,7 +2109,7 @@ function volcanoVideoFingerprint(input) {
 }
 
 function enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint, retryOf = null) {
-  const existing = taskStore.list().find((task) => isVolcanoVideoTask(task)
+  const existing = taskStore.list(owner.accountId).find((task) => isVolcanoVideoTask(task)
     && task.accountId === owner.accountId
     && task.input?.idempotencyKey === idempotencyKey);
   if (existing) {
@@ -2155,7 +2166,7 @@ async function handleVolcanoVideoTaskCreate(req, res) {
     const idempotencyKey = String(body?.idempotencyKey || "").trim();
     if (!/^[A-Za-z0-9_-]{16,80}$/.test(idempotencyKey)) throw Object.assign(new Error("提交编号无效，请刷新后重试。"), { statusCode: 400 });
     const fingerprint = volcanoVideoFingerprint(normalized);
-    const existing = taskStore.list().find((task) => isVolcanoVideoTask(task)
+    const existing = taskStore.list(owner.accountId).find((task) => isVolcanoVideoTask(task)
       && task.accountId === owner.accountId
       && task.input?.idempotencyKey === idempotencyKey);
     if (existing) {
@@ -2206,7 +2217,7 @@ function publicVideoTask(task, owner) {
 }
 
 function handleVolcanoVideoTaskList(res, owner) {
-  const tasks = taskStore.list().filter((task) => isVolcanoVideoTask(task) && ownsTask(task, owner))
+  const tasks = taskStore.list(owner.accountId).filter((task) => isVolcanoVideoTask(task) && ownsTask(task, owner))
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
     .map(task => publicVideoTask(task, owner));
   sendJson(res, 200, { tasks });
@@ -2320,7 +2331,7 @@ async function handleVolcanoVideoTaskRetry(req, res, owner) {
 }
 
 function handleTasksList(res, owner) {
-  sendJson(res, 200, { tasks: taskStore.list().filter((task) => !task.suiteId && task.kind !== "suite" && !isVolcanoVideoTask(task) && canUseModule(owner, moduleForTask(task)) && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicTask) });
+  sendJson(res, 200, { tasks: taskStore.list(owner.accountId).filter((task) => !task.suiteId && task.kind !== "suite" && !isVolcanoVideoTask(task) && canUseModule(owner, moduleForTask(task)) && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicTask) });
 }
 
 function ownsTask(task, owner) {
@@ -3293,7 +3304,7 @@ const httpServer = createServer((req, res) => {
   if (lookup && req.method === "GET") {
     const user = requireVolcanoVideoUser(req, res);
     if (!user) return;
-    const task = taskStore.list().find(item => isVolcanoVideoTask(item) && item.accountId === user.accountId && item.input.idempotencyKey === lookup[1]);
+    const task = taskStore.list(user.accountId).find(item => isVolcanoVideoTask(item) && item.accountId === user.accountId && item.input.idempotencyKey === lookup[1]);
     res.setHeader("Cache-Control", "no-store");
     return task ? sendJson(res, 200, { task: publicVideoTask(task, user) }) : sendJson(res, 404, { message: "尚未找到这笔提交。" });
   }
