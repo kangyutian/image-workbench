@@ -42,22 +42,19 @@ export interface VolcanoVideoTask {
   providerUsage?: { completion_tokens?: number; total_tokens?: number; tool_usage?: { web_search?: number } };
   warning?: string;
   submissionUncertain?: boolean;
+  missingReferences?: boolean;
   resumeAvailable?: boolean;
   retryable?: boolean;
 }
 
 export interface VolcanoVideoCapabilities {
   configured: boolean;
+  provider?: "cme" | "ark";
   configurationMessage?: string;
   models: Array<{ id: VolcanoVideoModelId; label: string; minDuration: number; maxDuration: number; maxImages: number; maxVideos: number; maxAudios: number; maxReferenceVideoDuration?: number; maxTotalReferenceVideoDuration?: number; resolutions: string[] }>;
   unavailableModels?: string[];
   ratios: string[];
   resolutions: string[];
-}
-
-export interface VolcanoVideoKeyAssignments {
-  slots: Array<{ id: string; status: "ready" | "missing" | "duplicate"; accountId: string | null }>;
-  accounts: Array<{ accountId: string; username: string }>;
 }
 
 export interface VideoTemplate {
@@ -69,26 +66,24 @@ export interface VideoTemplate {
   missingAssetCount: number;
 }
 
+export class VolcanoVideoRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 async function request(path: string, init?: RequestInit) {
   const response = await fetch(path, {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body?.message || "请求失败，请稍后重试。");
+  if (!response.ok) throw new VolcanoVideoRequestError(response.status, body?.message || `请求失败（HTTP ${response.status}）。`);
   return body;
 }
 
 export async function loadVolcanoVideoCapabilities(): Promise<VolcanoVideoCapabilities> {
   return (await request("/workbench/volcano-video/capabilities")).capabilities;
-}
-
-export async function loadVolcanoVideoKeys(): Promise<VolcanoVideoKeyAssignments> {
-  return request("/admin/volcano-video/keys");
-}
-
-export async function saveVolcanoVideoKey(id: string, accountId: string | null): Promise<VolcanoVideoKeyAssignments> {
-  return request("/admin/volcano-video/keys", { method: "PATCH", body: JSON.stringify({ id, accountId }) });
 }
 
 export async function loadVolcanoVideoTasks(): Promise<VolcanoVideoTask[]> {
@@ -115,17 +110,45 @@ export async function deleteVideoTemplate(id: string): Promise<void> {
 export async function stageVolcanoVideoImage(media: VolcanoVideoImageUpload): Promise<VolcanoVideoStagedImage> {
   const body = await request("/workbench/stage-image", {
     method: "POST",
+    signal: AbortSignal.timeout(120_000),
     body: JSON.stringify({ media, module: "official-video" }),
   });
-  if (!body?.media?.stagedUploadId) throw new Error("首帧图片暂存成功，但没有返回上传凭证。");
+  if (!body?.media?.stagedUploadId) throw new Error("图片暂存未返回上传凭证，请重新上传。");
   return body.media as VolcanoVideoStagedImage;
 }
 
-export async function createVolcanoVideoTask(input: VolcanoVideoInput): Promise<VolcanoVideoTask> {
-  return (await request("/workbench/volcano-video/tasks", {
+function submittedTask(body: { task?: VolcanoVideoTask }): VolcanoVideoTask {
+  const task = body?.task;
+  if (!task?.id || !task.input || !Array.isArray(task.results) || !Number.isFinite(Date.parse(task.createdAt))) {
+    throw new Error("服务器未返回完整的视频任务。");
+  }
+  return task;
+}
+
+export async function createVolcanoVideoTask(input: VolcanoVideoInput, idempotencyKey: string): Promise<VolcanoVideoTask> {
+  return submittedTask(await request("/workbench/volcano-video/tasks", {
     method: "POST",
-    body: JSON.stringify({ ...input, idempotencyKey: crypto.randomUUID() }),
-  })).task;
+    signal: AbortSignal.timeout(30_000),
+    body: JSON.stringify({ ...input, idempotencyKey }),
+  }));
+}
+
+export async function lookupVolcanoVideoSubmission(idempotencyKey: string): Promise<VolcanoVideoTask | null> {
+  try {
+    return submittedTask(await request(`/workbench/volcano-video/submissions/${encodeURIComponent(idempotencyKey)}`, {
+      cache: "no-store", signal: AbortSignal.timeout(15_000),
+    }));
+  } catch (cause) {
+    if (cause instanceof VolcanoVideoRequestError && cause.status === 404) return null;
+    throw cause;
+  }
+}
+
+export async function reconcileVolcanoVideoTask(id: string): Promise<{ task: VolcanoVideoTask; message: string }> {
+  const body = await request(`/workbench/volcano-video/tasks/${encodeURIComponent(id)}/reconcile`, {
+    method: "POST", signal: AbortSignal.timeout(45_000),
+  });
+  return { task: submittedTask(body), message: body.message || "已核对上游状态。" };
 }
 
 export async function retryVolcanoVideoTask(id: string): Promise<VolcanoVideoTask> {

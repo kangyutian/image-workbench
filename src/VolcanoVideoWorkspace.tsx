@@ -2,46 +2,36 @@ import { FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 
 import { AlertTriangle, Download, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
 import { listVideoReferences, uploadVideoReference as uploadVideoReferenceAsset, type LibraryAsset } from "./lib/assetApi";
 import { VideoCanvasWorkspace } from "./VideoCanvasWorkspace";
-import { VolcanoVideoKeyAdmin } from "./VolcanoVideoKeyAdmin";
 import {
   cancelVolcanoVideoTask,
-  createVolcanoVideoTask,
   deleteVideoTemplate,
   listVideoTemplates,
   loadVolcanoVideoCapabilities,
   loadVolcanoVideoTasks,
+  reconcileVolcanoVideoTask,
   retryVolcanoVideoTask,
   saveVideoTemplate,
-  stageVolcanoVideoImage,
   updateVideoTemplate,
+  VolcanoVideoRequestError,
   type VolcanoVideoCapabilities,
-  type VolcanoVideoImageUpload,
-  type VolcanoVideoInput,
   type VolcanoVideoModelId,
-  type VolcanoVideoStagedImage,
   type VolcanoVideoTask,
   type VideoTemplate,
 } from "./lib/volcanoVideoApi";
+import {
+  newVideoDraft, numberedReferences, referenceError, referenceNames, renumberMentions, runVideoSubmission,
+  type SubmissionAction, type VideoDraft, type VideoReference,
+} from "./lib/volcanoVideoDrafts";
+import { useVideoDraftStorage } from "./lib/useVideoDraftStorage";
 
-const MAX_FIRST_FRAME_BYTES = 30 * 1024 * 1024;
-type VideoReference = { type: "image" | "video" | "audio"; role?: "first_frame"; assetId?: string; url?: string; fileName?: string };
-type VideoDraft = { id: string; model: VolcanoVideoModelId; prompt: string; ratio: string; resolution: string; duration: number; generateAudio: boolean; referenceImages: VolcanoVideoImageUpload[]; references: VideoReference[]; error?: string; uncertain?: boolean };
-
-function readFirstFrameImage(file: File): Promise<VolcanoVideoImageUpload> {
-  if (!file.type.startsWith("image/")) return Promise.reject(new Error("请选择图片文件。"));
-  if (file.size <= 0 || file.size >= MAX_FIRST_FRAME_BYTES) return Promise.reject(new Error("参考图片必须大于 0 且小于 30MB。"));
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("参考图片读取失败，请重新选择。"));
-    reader.onload = () => {
-      if (typeof reader.result !== "string" || !reader.result.startsWith("data:image/")) {
-        reject(new Error("无法识别这张参考图片，请换一张图片后重试。"));
-        return;
-      }
-      resolve({ fileName: file.name, mimeType: file.type, size: file.size, dataUrl: reader.result });
-    };
-    reader.readAsDataURL(file);
-  });
+function LocalImage({ file, number }: { file: File; number: number }) {
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    const objectUrl = URL.createObjectURL(file);
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [file]);
+  return url ? <img src={url} alt={`参考图片 ${number}`} /> : null;
 }
 
 function formatImageSize(size: number) {
@@ -94,29 +84,38 @@ function formatDate(value: string) {
   return new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 }
 
-export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }) {
+function canRetryOrResume(task: VolcanoVideoTask) {
+  return task.status === "error" && (task.resumeAvailable
+    || (!task.submissionUncertain && !task.missingReferences && task.retryable !== false));
+}
+
+type WorkspaceProps = { draftScope: string; adminUsage?: ReactNode; onManageKeys?: () => void };
+
+export function VolcanoVideoWorkspace(props: WorkspaceProps) {
+  return <AccountWorkspace key={props.draftScope} {...props} />;
+}
+
+function AccountWorkspace({ draftScope, adminUsage, onManageKeys }: WorkspaceProps) {
   const [capabilities, setCapabilities] = useState<VolcanoVideoCapabilities | null>(null);
   const [tasks, setTasks] = useState<VolcanoVideoTask[]>([]);
-  const [model, setModel] = useState<VolcanoVideoModelId>("doubao-seedance-2.0");
-  const [prompt, setPrompt] = useState("");
-  const [ratio, setRatio] = useState("9:16");
-  const [resolution, setResolution] = useState("720p");
-  const [duration, setDuration] = useState(5);
-  const [generateAudio, setGenerateAudio] = useState(true);
-  const [referenceImages, setReferenceImages] = useState<VolcanoVideoImageUpload[]>([]);
-  const [references, setReferences] = useState<VideoReference[]>([]);
-  const [drafts, setDrafts] = useState<VideoDraft[]>([]);
+  const { state, update, storageError, retryStorage, active } = useVideoDraftStorage(draftScope);
+  const [placeholder] = useState(() => newVideoDraft());
+  const { editor, drafts } = state || { editor: placeholder, drafts: [] };
+  const { model, prompt, ratio, resolution, duration, generateAudio, referenceImages, references } = editor;
   const [templates, setTemplates] = useState<VideoTemplate[]>([]);
-  const [view, setView] = useState<"create" | "canvas" | "keys" | "usage">("create");
+  const [view, setView] = useState<"create" | "canvas" | "usage">("create");
   const [canvasOpened, setCanvasOpened] = useState(false);
   const [readingImage, setReadingImage] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState("");
+  const [checkResult, setCheckResult] = useState<{ id: string; message: string; failed?: boolean } | null>(null);
   const [error, setError] = useState("");
   const [historyFilter, setHistoryFilter] = useState<"all" | "active" | "done" | "error">("all");
   const [hasLoadedTasks, setHasLoadedTasks] = useState(false);
   const [assetChoices, setAssetChoices] = useState<LibraryAsset[]>([]);
+  const [assetError, setAssetError] = useState("");
+  const assetRequest = useRef(0);
   const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const firstFrameInputRef = useRef<HTMLInputElement | null>(null);
@@ -128,11 +127,46 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
     || (historyFilter === "active" ? task.status === "queued" || task.status === "running" : task.status === historyFilter));
   const modelInfo = capabilities?.models.find((item) => item.id === model);
   const fallbackMaxDuration = model.startsWith("doubao-seedance-2.5") ? 30 : 15;
-  const maxImages = modelInfo?.maxImages || 9;
-  const maxVideos = modelInfo?.maxVideos || 3;
+  const maxImages = modelInfo?.maxImages ?? 9;
+  const maxVideos = modelInfo?.maxVideos ?? 3;
+  const locked = !state || submitting || readingImage || Boolean(editor.pending);
+  const hasContent = Boolean(prompt.trim() || references.length || referenceImages.length);
+  const numbered = numberedReferences(editor);
+  const imageCount = referenceImages.length + references.filter(item => item.type === "image").length;
+  const videoCount = references.filter(item => item.type === "video").length;
+  const readyDrafts = drafts.filter(draft => !draft.pending);
+  const needsUpload = editor.needsUpload && !referenceImages.length && !references.length;
   const minDuration = modelInfo?.minDuration ?? 4;
   const maxDuration = modelInfo?.maxDuration ?? fallbackMaxDuration;
   const durationOptions = Array.from({ length: maxDuration - minDuration + 1 }, (_, index) => index + minDuration);
+
+  function changeEditor(changes: Partial<VideoDraft>) {
+    void update(previous => ({
+      ...previous,
+      editor: { ...previous.editor, error: undefined, ...changes },
+    }));
+  }
+
+  async function refreshAssets() {
+    const request = ++assetRequest.current;
+    try {
+      const assets = await listVideoReferences();
+      if (assetRequest.current !== request) return;
+      setAssetChoices(assets.filter(item => item.kind === "image" || item.kind === "video"));
+      setAssetError("");
+    } catch {
+      if (assetRequest.current === request) setAssetError("无法载入参考素材，请检查网络或素材库权限。");
+    }
+  }
+
+  useEffect(() => {
+    if (state && [editor, ...drafts].some(item => item.references.some(ref => ref.assetId))) void refreshAssets();
+  }, [Boolean(state)]);
+
+  function includeAssets(assets: LibraryAsset[]) {
+    ++assetRequest.current;
+    setAssetChoices(current => [...assets, ...current.filter(item => !assets.some(asset => asset.id === item.id))]);
+  }
 
   function addAssetReference(asset: LibraryAsset, selection = mention, availableAssets = assetChoices) {
     if (asset.kind === "image") {
@@ -147,18 +181,23 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
       const durationError = referenceVideoDurationError(model, [...references, nextReference], availableAssets, modelInfo);
       if (durationError) throw new Error(durationError);
     }
-    setReferences(current => [...current, nextReference]);
-    if (selection) {
-      const index = references.filter(item => item.type === asset.kind).length + (asset.kind === "image" ? referenceImages.length : 0) + 1;
-      const label = `@${asset.kind === "image" ? "图片" : "视频"}${index}`;
-      setPrompt(current => current.slice(0, selection.start) + label + current.slice(selection.end));
-      setMention(null);
-      requestAnimationFrame(() => { const el = promptRef.current; if (el) { const cursor = selection.start + label.length; el.focus(); el.setSelectionRange(cursor, cursor); } });
-    }
+    const next = [...references, nextReference];
+    if (!selection) { changeEditor({ references: next }); return; }
+    const label = numberedReferences({ ...editor, references: next })[next.length - 1].label;
+    const text = prompt.slice(0, selection.start) + label + prompt.slice(selection.end);
+    if (text.length > 2000) throw new Error("插入素材后提示词超过 2000 字，请先精简。");
+    changeEditor({ references: next, prompt: text });
+    setMention(null);
+    requestAnimationFrame(() => {
+      const el = promptRef.current;
+      const cursor = selection.start + label.length;
+      el?.focus();
+      el?.setSelectionRange(cursor, cursor);
+    });
   }
 
   async function selectMention(asset: LibraryAsset) {
-    if (!mention || readingImage || submitting) return;
+    if (!mention || locked) return;
     setReadingImage(true); setError("");
     try {
       addAssetReference(asset, mention);
@@ -167,21 +206,21 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
   }
 
   async function uploadVideoReference(file?: File) {
-    if (!file) return;
+    if (!file || locked) return;
     if (file.size <= 0 || file.size > 200 * 1024 * 1024) { setError("参考视频须大于 0 且不超过 200 MB。"); return; }
     if (!["video/mp4", "video/quicktime"].includes(file.type)) { setError("参考视频仅支持 MP4 或 MOV。"); return; }
     if (references.filter(item => item.type === "video").length >= maxVideos) { setError(`${modelInfo?.label || "当前模型"}最多支持 ${maxVideos} 个参考视频。`); return; }
     setReadingImage(true); setError("");
     try {
       const asset = await uploadVideoReferenceAsset(file);
-      setAssetChoices(current => [asset, ...current.filter(item => item.id !== asset.id)]);
+      includeAssets([asset]);
       addAssetReference(asset, null, [asset, ...assetChoices.filter(item => item.id !== asset.id)]);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "参考视频上传失败。"); }
     finally { setReadingImage(false); }
   }
 
   async function useCanvasAssets(assets: LibraryAsset[], task: VolcanoVideoTask) {
-    if (prompt.trim() || referenceImages.length || references.length) throw new Error("请先提交或加入当前编辑中的任务，再使用画布任务。");
+    if (locked || hasContent) throw new Error("请先提交或加入当前编辑中的任务，再使用画布任务。");
     if (!capabilities?.models.some(model => model.id === task.input.model)) throw new Error("画布任务使用的模型当前不可用。");
     const imageCount = assets.filter(asset => asset.kind === "image").length;
     const videoCount = assets.filter(asset => asset.kind === "video").length;
@@ -190,10 +229,8 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
     const nextReferences = assets.map(asset => ({ type: asset.kind, assetId: asset.id, fileName: asset.name }));
     const durationError = referenceVideoDurationError(task.input.model, nextReferences, assets, targetModel);
     if (durationError) throw new Error(durationError);
-    setModel(task.input.model); setPrompt(task.input.prompt); setRatio(task.input.ratio);
-    setResolution(task.input.resolution); setDuration(task.input.duration); setGenerateAudio(task.input.generateAudio);
-    setReferenceImages([]);
-    setReferences(nextReferences);
+    includeAssets(assets);
+    changeEditor({ ...newVideoDraft(task.input), prompt: task.input.prompt, references: nextReferences });
     setView("create");
   }
 
@@ -240,7 +277,7 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
   }
 
   async function applyTemplate(template: VideoTemplate) {
-    if (prompt.trim() || referenceImages.length || references.length) { setError("请先提交或加入当前编辑中的任务，再使用样片。"); return; }
+    if (locked || hasContent) { setError("请先提交或加入当前编辑中的任务，再使用样片。"); return; }
     if (template.missingAssetCount) { setError(`样片有 ${template.missingAssetCount} 个素材不可访问，请联系创建者共享或重新上传。`); return; }
     const targetModel = capabilities?.models.find(item => item.id === template.settings.model);
     if (!targetModel) { setError("样片使用的模型当前不可用，请选择其他样片。"); return; }
@@ -249,10 +286,8 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
     const durationError = referenceVideoDurationError(template.settings.model, templateReferences, [...assetChoices, ...template.assets], targetModel);
     if (durationError) { setError(durationError); return; }
     setError("");
-    setModel(template.settings.model); setPrompt(template.settings.prompt); setRatio(template.settings.ratio);
-    setResolution(template.settings.resolution); setDuration(template.settings.duration); setGenerateAudio(template.settings.generateAudio);
-    setReferenceImages([]);
-    setReferences(templateReferences);
+    includeAssets(template.assets);
+    changeEditor({ ...newVideoDraft(template.settings), prompt: template.settings.prompt, references: templateReferences });
   }
 
   async function changeTemplate(template: VideoTemplate, remove: boolean) {
@@ -273,90 +308,148 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
     return () => window.clearInterval(timer);
   }, [activeTasks]);
 
-  useEffect(() => {
-    const maxDuration = modelInfo?.maxDuration || fallbackMaxDuration;
-    if (duration > maxDuration) setDuration(maxDuration);
-    if (modelInfo?.resolutions && !modelInfo.resolutions.includes(resolution)) setResolution("720p");
-  }, [modelInfo, fallbackMaxDuration, duration, resolution]);
+  function validationError(draft: VideoDraft) {
+    const limits = capabilities?.models.find(item => item.id === draft.model);
+    if (capabilities && !limits) return "当前账号无法使用此模型，请重新选择。";
+    if (limits && (!limits.resolutions.includes(draft.resolution)
+      || (draft.duration !== -1 && (draft.duration < limits.minDuration || draft.duration > limits.maxDuration)))) {
+      return "当前模型不支持此时长或分辨率，请调整参数。";
+    }
+    if (draft.references.some(ref => ref.assetId && !assetChoices.some(asset => asset.id === ref.assetId && asset.kind === ref.type))) {
+      return assetError || "参考素材不存在或无权访问，请刷新素材列表或重新上传。";
+    }
+    return referenceError(draft) || referenceVideoDurationError(draft.model, draft.references, assetChoices, limits);
+  }
 
+  function addDraft() {
+    if (locked) return;
+    if (!hasContent) { setError("请先填写提示词或添加参考素材，再加入批量任务。"); return; }
+    if (drafts.length >= 10) { setError("批量任务最多添加 10 条。"); return; }
+    const problem = validationError(editor);
+    if (problem) { setError(problem); return; }
+    void update(previous => ({ editor: newVideoDraft(editor), drafts: [...previous.drafts, editor] }));
+    setMention(null);
+    setError("");
+  }
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!capabilities?.configured || submitting) return;
-    const durationError = referenceVideoDurationError(model, references, assetChoices, modelInfo);
-    if (durationError) { setError(durationError); return; }
+  function editDraft(draft: VideoDraft) {
+    if (locked || draft.pending) return;
+    if (hasContent) { setError("请先提交或加入当前编辑中的任务，再编辑其他任务。"); return; }
+    void update(previous => ({ editor: draft, drafts: previous.drafts.filter(item => item.id !== draft.id) }));
+    setError("");
+  }
+
+  function reuseSettings(task: VolcanoVideoTask) {
+    if (locked || hasContent) { setError("请先将当前内容加入批量任务，再复用提示词和参数。"); return; }
+    const next = { ...newVideoDraft(task.input), prompt: task.input.prompt, needsUpload: true };
+    void update(previous => ({ ...previous, editor: next }));
+    setError("");
+    promptRef.current?.focus();
+  }
+
+  async function submitItems(items: VideoDraft[], action: SubmissionAction) {
+    if (submitting || readingImage || !state || !items.length) return;
+    if (action !== "check" && (!capabilities?.configured || storageError)) return;
+    if (action === "replay" && !window.confirm("将按原编号和原参数重发。若此前未创建任务，本次可能产生费用，确认重发？")) return;
     setSubmitting(true);
+    setMention(null);
     setError("");
     try {
-      const stagedImages: VolcanoVideoStagedImage[] = await Promise.all(referenceImages.map(stageVolcanoVideoImage));
-      const input: VolcanoVideoInput = {
-        model,
-        prompt,
-        ratio,
-        resolution,
-        duration,
-        generateAudio,
-        referenceImages: stagedImages,
-        references,
-      };
-      const task = await createVolcanoVideoTask(input);
-      setTasks((current) => [task, ...current.filter((item) => item.id !== task.id)]);
-      setPrompt("");
-      setReferenceImages([]);
-      setReferences([]);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法创建视频任务。");
+      for (const draft of items) {
+        if (!active()) break;
+        let storageFailed = false;
+        async function checkpoint(next: VideoDraft) {
+          // Don't lock an unsent draft if persisting the pre-POST record fails.
+          const beforePost = next.pending === "unknown" && !next.error;
+          const saved = await update(previous => previous.editor.id === draft.id
+            ? { ...previous, editor: next }
+            : { ...previous, drafts: previous.drafts.map(item => item.id === draft.id ? next : item) }, beforePost);
+          storageFailed = !saved;
+          return saved;
+        }
+        const problem = action === "submit" && validationError(draft);
+        if (problem) {
+          if (!await checkpoint({ ...draft, error: problem })) break;
+          continue;
+        }
+        const task = await runVideoSubmission(draft, action, checkpoint, active);
+        if (storageFailed || !active()) break;
+        if (!task) continue;
+        setTasks(current => [task, ...current.filter(item => item.id !== task.id)]);
+        const saved = await update(previous => previous.editor.id === draft.id
+          ? { ...previous, editor: newVideoDraft(draft) }
+          : { ...previous, drafts: previous.drafts.filter(item => item.id !== draft.id) });
+        if (!saved) break;
+      }
     } finally {
       setSubmitting(false);
     }
   }
 
-  function addDraft() {
-    if (!prompt.trim() && !references.length && !referenceImages.length) { setError("请先填写提示词或添加参考素材，再加入批量任务。"); return; }
-    if (drafts.length >= 10) { setError("批量任务最多添加 10 条。"); return; }
-    const durationError = referenceVideoDurationError(model, references, assetChoices, modelInfo);
-    if (durationError) { setError(durationError); return; }
-    setDrafts(current => [...current, { id: crypto.randomUUID(), model, prompt, ratio, resolution, duration, generateAudio, referenceImages: [...referenceImages], references: [...references] }]);
-    setPrompt(""); setReferenceImages([]); setReferences([]); setError("");
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!locked && hasContent && !needsUpload) void submitItems([editor], "submit");
   }
 
-  function editDraft(draft: VideoDraft) {
-    if (prompt.trim() || referenceImages.length || references.length) { setError("请先提交或加入当前编辑中的任务，再编辑其他任务。"); return; }
-    setModel(draft.model); setPrompt(draft.prompt); setRatio(draft.ratio); setResolution(draft.resolution);
-    setDuration(draft.duration); setGenerateAudio(draft.generateAudio); setReferenceImages(draft.referenceImages); setReferences(draft.references);
-    setDrafts(current => current.filter(item => item.id !== draft.id));
+  function submitDrafts() {
+    if (window.confirm(`将提交 ${readyDrafts.length} 个视频任务，可能产生费用。确认批量提交？`)) {
+      void submitItems(readyDrafts, "submit");
+    }
   }
 
-  async function submitDrafts() {
-    if (!capabilities?.configured || submitting || !drafts.length) return;
-    if (!window.confirm(`将提交 ${drafts.filter(item => !item.uncertain).length} 个视频任务，可能产生费用。确认批量提交？`)) return;
-    setSubmitting(true); setError("");
-    try {
-      for (const draft of drafts.filter(item => !item.uncertain)) {
-        const durationError = referenceVideoDurationError(draft.model, draft.references, assetChoices, capabilities?.models.find(item => item.id === draft.model));
-        if (durationError) {
-          setDrafts(current => current.map(item => item.id === draft.id ? { ...item, error: durationError } : item));
-          continue;
-        }
-        let staged: VolcanoVideoStagedImage[];
-        try { staged = await Promise.all(draft.referenceImages.map(stageVolcanoVideoImage)); }
-        catch (cause) {
-          const message = cause instanceof Error ? cause.message : "素材上传失败";
-          setDrafts(current => current.map(item => item.id === draft.id ? { ...item, error: message } : item));
-          continue;
-        }
-        try {
-          const task = await createVolcanoVideoTask({ model: draft.model, prompt: draft.prompt, ratio: draft.ratio, resolution: draft.resolution, duration: draft.duration, generateAudio: draft.generateAudio, referenceImages: staged, references: draft.references });
-          setTasks(current => [task, ...current.filter(item => item.id !== task.id)]);
-          setDrafts(current => current.filter(item => item.id !== draft.id));
-        } catch (cause) {
-          const message = cause instanceof Error ? cause.message : "任务提交失败";
-          // A lost response may still have created a billable task. Require manual review.
-          const uncertain = cause instanceof TypeError;
-          setDrafts(current => current.map(item => item.id === draft.id ? { ...item, error: uncertain ? "提交状态不明，请先刷新任务记录核对，再决定是否重新创建。" : message, uncertain } : item));
-        }
-      }
-    } finally { setSubmitting(false); }
+  function submissionNotice(draft: VideoDraft) {
+    if (!draft.pending) return draft.error && <span role="alert">{draft.error}</span>;
+    if (submitting && !draft.error) return null;
+    return <div className="volcano-video-alert" role="alert">
+      <div>提交状态待核对（编号 {draft.id}）。任务可能已创建，请勿重复提交。{draft.error}</div>
+      <button className="secondary" type="button" disabled={submitting || readingImage} onClick={() => void submitItems([draft], "check")}>核对提交状态</button>
+      {draft.pending === "absent" && <button className="secondary" type="button" disabled={submitting || readingImage || !capabilities?.configured || !!storageError} onClick={() => void submitItems([draft], "replay")}>按原编号重发</button>}
+    </div>;
+  }
+
+  function addImages(files: File[]) {
+    if (locked || !files.length) return;
+    if (imageCount + files.length > maxImages) { setError(`${modelInfo?.label || "当前模型"}最多支持 ${maxImages} 张参考图片。`); return; }
+    if (files.some(file => !file.type.startsWith("image/") || file.size <= 0 || file.size >= 30 * 1024 * 1024)) {
+      setError("请选择大于 0 且小于 30 MB 的图片。"); return;
+    }
+    const next = [...referenceImages, ...files];
+    if (next.reduce((sum, file) => sum + file.size, 0) > 40 * 1024 * 1024) { setError("参考图片合计不能超过 40 MB。"); return; }
+    const shifted = renumberMentions(prompt, "image", referenceImages.length + 1, files.length, imageCount);
+    if (shifted === null || shifted.length > 2000) { setError("调整参考编号后提示词超过 2000 字，请先精简。"); return; }
+    changeEditor({ referenceImages: next, prompt: shifted });
+    setMention(null);
+    setError("");
+  }
+
+  function removeReference(type: VideoReference["type"], number: number, index?: number) {
+    const count = type === "image" ? imageCount : references.filter(item => item.type === type).length;
+    const shifted = renumberMentions(prompt, type, number, -1, count);
+    if (shifted === null) { setError(`请先删除提示词中的“@${referenceNames[type]}${number}”，再移除素材。`); return; }
+    if (index === undefined) {
+      changeEditor({
+        prompt: shifted, referenceImages: referenceImages.filter((_, i) => i !== number - 1),
+        staged: editor.staged.filter((_, i) => i !== number - 1),
+      });
+    } else changeEditor({ prompt: shifted, references: references.filter((_, i) => i !== index) });
+    setMention(null);
+    setError("");
+  }
+
+  function previews(type: VideoReference["type"]) {
+    return numbered.filter(item => item.reference.type === type).map(({ reference, index, number, label }) => {
+      const asset = assetChoices.find(item => item.id === reference.assetId && item.kind === type);
+      const url = asset?.url || reference.url;
+      return <div className="volcano-video-image-preview" key={`${reference.assetId || reference.url}-${index}`}>
+        {url && type === "image" && <img src={url} alt={reference.fileName || "参考图片"} />}
+        {url && type === "video" && <video src={url} preload="metadata" controls />}
+        {url && type === "audio" && <audio src={url} preload="metadata" controls />}
+        <div><strong>{label}：{reference.fileName || asset?.name || "外部链接"}</strong>
+          <span>{!url ? "无法预览，请刷新素材列表或重新上传" : asset?.durationSeconds ? `${asset.durationSeconds.toFixed(1)} 秒` : "已加入参考"}</span>
+        </div>
+        <button className="ghost" type="button" disabled={locked} onClick={() => removeReference(type, number, index)} aria-label={`移除${label.slice(1)}`}><X size={16} />移除</button>
+      </div>;
+    });
   }
 
   async function cancel(task: VolcanoVideoTask) {
@@ -372,7 +465,23 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
     }
   }
 
+  async function reconcile(id: string) {
+    setBusyTaskId(id);
+    setCheckResult(null);
+    try {
+      const result = await reconcileVolcanoVideoTask(id);
+      setTasks(current => current.map(item => item.id === id ? result.task : item));
+      setCheckResult({ id, message: result.message });
+    } catch (cause) {
+      const message = cause instanceof VolcanoVideoRequestError ? cause.message : "暂时无法核对上游状态，请检查网络后再试。";
+      setCheckResult({ id, message, failed: true });
+    } finally {
+      setBusyTaskId("");
+    }
+  }
+
   async function retry(task: VolcanoVideoTask) {
+    if (!canRetryOrResume(task)) return;
     setBusyTaskId(task.id);
     setError("");
     try {
@@ -387,19 +496,16 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
 
   return <section className="volcano-video-workspace">
     <header className="volcano-video-heading">
-      <div><h1>火山官方视频</h1><p>用 Seedance 将提示词、参考图和参考视频生成新片段。</p></div>
+      <div><h1>火山官方视频</h1><p>用 Seedance 将提示词、参考图和参考视频生成新片段。{capabilities?.provider && `当前服务：${capabilities.provider === "cme" ? "移动云 MoMA" : "火山方舟"}`}</p></div>
     </header>
 
     <nav className="volcano-video-nav" aria-label="火山视频工作区">
       <button type="button" aria-pressed={view === "create"} onClick={() => { setView("create"); void refreshCapabilities(); }}>视频生成</button>
       <button type="button" aria-pressed={view === "canvas"} onClick={() => { setCanvasOpened(true); setView("canvas"); }}>视频画布</button>
-      {adminUsage && <>
-        <button type="button" aria-pressed={view === "keys"} onClick={() => setView("keys")}>密钥分配</button>
-        <button type="button" aria-pressed={view === "usage"} onClick={() => setView("usage")}>账号用量</button>
-      </>}
+      {onManageKeys && <button type="button" onClick={onManageKeys}>管理密钥</button>}
+      {adminUsage && <button type="button" aria-pressed={view === "usage"} onClick={() => setView("usage")}>账号用量</button>}
     </nav>
     {canvasOpened && <div hidden={view !== "canvas"}><VideoCanvasWorkspace onUseAssets={useCanvasAssets} /></div>}
-    {view === "keys" && adminUsage && <VolcanoVideoKeyAdmin onChange={() => void refreshCapabilities()} />}
     {view === "usage" && adminUsage}
 
     <div className="volcano-video-create" hidden={view !== "create"}>
@@ -407,111 +513,110 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
     {!loading && capabilities && !capabilities.configured && <div className="volcano-video-setup" role="status">
       <AlertTriangle size={18} /><span>{capabilities.configurationMessage || "请联系管理员配置火山视频密钥。"}</span>
     </div>}
-    <form className="panel volcano-video-form volcano-video-composer" onSubmit={submit}>
-      <div className="field volcano-prompt-field"><div className="volcano-prompt-heading"><label htmlFor="volcano-prompt">提示词</label><small>{prompt.length}/2000</small></div><textarea id="volcano-prompt" ref={promptRef} value={prompt} disabled={readingImage} onChange={(event) => {
-        const value = event.target.value; const cursor = event.target.selectionStart; setPrompt(value);
+    {storageError && <div className="volcano-video-alert" role="alert">{storageError}
+      <button type="button" className="secondary" disabled={submitting} onClick={retryStorage}>{state ? "重试保存" : "重试恢复"}</button>
+    </div>}
+    {!state && !storageError && <div role="status">正在恢复本账号的草稿…</div>}
+    {assetError && <div className="volcano-video-alert" role="alert">{assetError}</div>}
+    {(assetError || references.some(ref => ref.assetId && !assetChoices.some(asset => asset.id === ref.assetId))) &&
+      <button type="button" className="secondary" onClick={() => void refreshAssets()}>刷新素材列表</button>}
+    {state && <form className="panel volcano-video-form volcano-video-composer" onSubmit={submit}>
+      <div className="field volcano-prompt-field"><div className="volcano-prompt-heading"><label htmlFor="volcano-prompt">提示词</label><small>{prompt.length}/2000</small></div><textarea id="volcano-prompt" ref={promptRef} value={prompt} disabled={locked} onChange={(event) => {
+        const value = event.target.value; const cursor = event.target.selectionStart; changeEditor({ prompt: value });
         const match = value.slice(0, cursor).match(/@([^\s@]{0,40})$/);
         if (!match || submitting) { setMention(null); return; }
         setMention({ start: cursor - match[0].length, end: cursor, query: match[1] });
-        void listVideoReferences().then(items => setAssetChoices(items.filter(item => item.kind === "image" || item.kind === "video"))).catch(() => setAssetChoices([]));
+        if (!mention) void refreshAssets();
       }} maxLength={2000} rows={5} placeholder="描述主体、镜头运动、节奏与氛围；输入 @ 引用已上传的图片或视频" />
         {mention && <div className="volcano-mention-list" role="listbox" aria-label="选择图片或视频素材">
-          {assetChoices.filter(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())).slice(0, 10).map(asset => <button type="button" role="option" aria-selected="false" key={asset.id} disabled={readingImage || submitting} onClick={() => void selectMention(asset)}>{asset.name} · {asset.kind === "image" ? "图片" : "视频"} · {asset.shared ? "共享" : "个人"}</button>)}
+          {assetChoices.filter(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())).slice(0, 10).map(asset => <button type="button" role="option" aria-selected="false" key={asset.id} disabled={locked} onClick={() => void selectMention(asset)}>{asset.name} · {asset.kind === "image" ? "图片" : "视频"} · {asset.shared ? "共享" : "个人"}</button>)}
           {!assetChoices.some(asset => asset.name.toLowerCase().includes(mention.query.toLowerCase())) && <span>没有匹配的图片或视频素材；请先上传或检查素材库权限。</span>}
           <button type="button" onClick={() => setMention(null)}>关闭</button>
         </div>}
       </div>
       <div className="volcano-video-settings">
         <h2>生成参数</h2>
-        <label className="field"><span>模型</span><select value={model} onChange={(event) => {
+        {capabilities && !modelInfo && <p role="alert">此模型当前不可用，请重新选择。</p>}
+        <label className="field"><span>模型</span><select disabled={locked} value={model} onChange={(event) => {
           const next = event.target.value as VolcanoVideoModelId;
           const nextModel = capabilities?.models.find(item => item.id === next);
-          setModel(next);
-          if (nextModel && !nextModel.resolutions.includes(resolution)) setResolution("720p");
-          if (nextModel && duration !== -1 && (duration < nextModel.minDuration || duration > nextModel.maxDuration)) {
-            setDuration(Math.min(nextModel.maxDuration, Math.max(nextModel.minDuration, duration)));
-          }
+          if (!nextModel) return;
+          changeEditor({
+            model: next,
+            resolution: nextModel.resolutions.includes(resolution) ? resolution : nextModel.resolutions[0],
+            duration: duration === -1 ? -1 : Math.min(nextModel.maxDuration, Math.max(nextModel.minDuration, duration)),
+          });
         }}>
+        {capabilities && !modelInfo && <option value={model} disabled>{model}（不可用）</option>}
         {(capabilities?.models || MODEL_IDS.map((id) => ({ id, label: id.replace("doubao-", "").replace(/-/g, " "), minDuration: 4, maxDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxImages: id === "doubao-seedance-2.5" ? 30 : id === "doubao-seedance-2.5-flash" ? 10 : 9, maxVideos: id === "doubao-seedance-2.5" ? 10 : id === "doubao-seedance-2.5-flash" ? 5 : 3, maxAudios: id === "doubao-seedance-2.5" ? 10 : id === "doubao-seedance-2.5-flash" ? 5 : 3, maxReferenceVideoDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, maxTotalReferenceVideoDuration: id.startsWith("doubao-seedance-2.5") ? 30 : 15, resolutions: id.endsWith("mini") || id.endsWith("flash") || id.endsWith("fast") ? ["480p", "720p"] : ["480p", "720p", "1080p"] }))).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select></label>
-        <label className="field"><span>比例</span><select value={ratio} onChange={(event) => setRatio(event.target.value)}>
+        <label className="field"><span>比例</span><select disabled={locked} value={ratio} onChange={(event) => changeEditor({ ratio: event.target.value })}>
           {(capabilities?.ratios || Object.keys(RATIO_LABELS)).map((value) => <option key={value} value={value}>{RATIO_LABELS[value] || value}</option>)}
         </select></label>
-        <label className="field"><span>时长</span><select value={duration} onChange={(event) => setDuration(Number(event.target.value))}>
+        <label className="field"><span>时长</span><select disabled={locked} value={duration} onChange={(event) => changeEditor({ duration: Number(event.target.value) })}>
           <option value={-1}>智能选择</option>{durationOptions.map((seconds) => <option key={seconds} value={seconds}>{seconds} 秒</option>)}
         </select></label>
-        <label className="field"><span>分辨率</span><select value={resolution} onChange={(event) => setResolution(event.target.value)}>
+        <label className="field"><span>分辨率</span><select disabled={locked} value={resolution} onChange={(event) => changeEditor({ resolution: event.target.value })}>
           {(modelInfo?.resolutions || ["480p", "720p", "1080p"]).map((value) => <option key={value} value={value}>{value}</option>)}
         </select></label>
-        <label className="volcano-audio-toggle"><input type="checkbox" checked={generateAudio} onChange={(event) => setGenerateAudio(event.target.checked)} /><span><strong>生成音频</strong><small>同步生成对白、音效和配乐</small></span></label>
+        <label className="volcano-audio-toggle"><input type="checkbox" checked={generateAudio} disabled={locked} onChange={(event) => changeEditor({ generateAudio: event.target.checked })} /><span><strong>生成音频</strong><small>同步生成对白、音效和配乐</small></span></label>
         {!!capabilities?.unavailableModels?.length && <p className="volcano-video-catalog-note" role="status">上游暂未提供 {capabilities.unavailableModels.join("、")}。</p>}
       </div>
       <div className="volcano-video-references">
+      {needsUpload && <div role="alert">仅复用了提示词和参数。原素材已失效，请按提示词中的编号重新上传或选择参考素材。</div>}
       <section className="volcano-video-image-field" aria-label="参考图片">
-        <div className="volcano-video-image-heading"><div><strong>参考图片（{referenceImages.length + references.filter(item => item.type === "image").length}/{maxImages}）</strong><span>单张小于 30 MB，合计不超过 40 MB。</span></div>
-          <input ref={firstFrameInputRef} type="file" accept="image/*" multiple hidden onChange={(event) => {
-            const files = Array.from(event.target.files || []);
+        <div className="volcano-video-image-heading"><div><strong>参考图片（{imageCount}/{maxImages}）</strong><span>单张小于 30 MB，合计不超过 40 MB。</span></div>
+          <input ref={firstFrameInputRef} type="file" accept="image/*" multiple hidden disabled={locked} onChange={event => {
+            addImages(Array.from(event.currentTarget.files || []));
             event.currentTarget.value = "";
-            if (!files.length) return;
-            if (referenceImages.length + references.filter(item => item.type === "image").length + files.length > maxImages) { setError(`${modelInfo?.label || "当前模型"}最多支持 ${maxImages} 张参考图片。`); return; }
-            if (referenceImages.reduce((sum, image) => sum + image.size, 0) + files.reduce((sum, file) => sum + file.size, 0) > 40 * 1024 * 1024) { setError("参考图片合计不能超过 40MB。"); return; }
-            setReadingImage(true); setError("");
-            void Promise.all(files.map(readFirstFrameImage)).then(images => setReferenceImages(current => [...current, ...images])).catch(cause => setError(cause instanceof Error ? cause.message : "参考图片读取失败。")).finally(() => setReadingImage(false));
           }} />
-          <button className="secondary" type="button" disabled={readingImage || submitting || referenceImages.length + references.filter(item => item.type === "image").length >= maxImages} onClick={() => firstFrameInputRef.current?.click()}><ImagePlus size={16} />上传图片</button>
+          <button className="secondary" type="button" disabled={locked || imageCount >= maxImages} onClick={() => firstFrameInputRef.current?.click()}><ImagePlus size={16} />上传图片</button>
         </div>
         {referenceImages.map((image, index) => <div className="volcano-video-image-preview" key={index}>
-          <img src={image.dataUrl} alt={`参考图片 ${index + 1}`} />
-          <div><strong>图片{index + 1}：{image.fileName}</strong><span>{formatImageSize(image.size)}</span></div>
-          <button className="ghost" type="button" disabled={submitting || readingImage} onClick={() => { if (/图片\s*\d+/.test(prompt)) { setError("请先删除提示词中的图片编号，再移除参考图，避免编号错位。"); return; } setReferenceImages(current => current.filter((_, i) => i !== index)); }} aria-label={`移除图片${index + 1}`}><X size={16} />移除</button>
+          <LocalImage file={image} number={index + 1} />
+          <div><strong>@图片{index + 1}：{image.name}</strong><span>{formatImageSize(image.size)}</span></div>
+          <button className="ghost" type="button" disabled={locked} onClick={() => removeReference("image", index + 1)} aria-label={`移除图片${index + 1}`}><X size={16} />移除</button>
         </div>)}
+        {previews("image")}
       </section>
       <section className="volcano-video-image-field" aria-label="参考视频">
-        <div className="volcano-video-image-heading"><div><strong>参考视频（{references.filter(item => item.type === "video").length}/{maxVideos}）</strong><span>上传 MP4 或 MOV，用于参考动作、风格或镜头节奏；单个文件不超过 200 MB，单条及总时长受所选模型限制。</span></div>
-          <input ref={videoReferenceInputRef} type="file" accept="video/mp4,video/quicktime,.mp4,.mov" hidden onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void uploadVideoReference(file); }} />
-          <button className="secondary" type="button" disabled={readingImage || submitting || references.filter(item => item.type === "video").length >= maxVideos} onClick={() => videoReferenceInputRef.current?.click()}><Video size={16} />上传视频</button>
+        <div className="volcano-video-image-heading"><div><strong>参考视频（{videoCount}/{maxVideos}）</strong><span>上传 MP4 或 MOV，用于参考动作、风格或镜头节奏；单个文件不超过 200 MB，单条及总时长受所选模型限制。</span></div>
+          <input ref={videoReferenceInputRef} type="file" accept="video/mp4,video/quicktime,.mp4,.mov" hidden disabled={locked} onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void uploadVideoReference(file); }} />
+          <button className="secondary" type="button" disabled={locked || videoCount >= maxVideos} onClick={() => videoReferenceInputRef.current?.click()}><Video size={16} />上传视频</button>
         </div>
-        {references.map((reference, index) => {
-          const asset = assetChoices.find(item => item.id === reference.assetId);
-          const referenceNumber = references.slice(0, index + 1).filter(item => item.type === reference.type).length + (reference.type === "image" ? referenceImages.length : 0);
-          return <div className="volcano-video-image-preview" key={`${reference.assetId || reference.url}-${index}`}>
-            {asset?.kind === "image" ? <img src={asset.url} alt={reference.fileName || "参考图片"} /> : asset?.kind === "video" ? <video src={asset.url} preload="metadata" controls /> : <span className="asset-reference-icon">{reference.type === "image" ? <ImagePlus size={18} /> : <Video size={18} />}</span>}
-            <div><strong>@{reference.type === "image" ? `图片${referenceNumber}` : `视频${referenceNumber}`}：{reference.fileName || reference.url || "参考素材"}</strong><span>{reference.type === "video" && asset?.durationSeconds ? `${asset.durationSeconds.toFixed(1)} 秒` : "已加入参考"}</span></div>
-            <button className="ghost" type="button" disabled={submitting || readingImage} onClick={() => {
-              const label = `@${reference.type === "image" ? "图片" : reference.type === "video" ? "视频" : "音频"}${referenceNumber}`;
-              if (prompt.includes(label)) { setError(`请先删除提示词中的“${label}”，再移除素材，避免编号错位。`); return; }
-              setReferences(current => current.filter((_, at) => at !== index));
-            }} aria-label="移除参考素材"><X size={16} />移除</button>
-          </div>;
-        })}
+        {previews("video")}
       </section>
+      {references.some(ref => ref.type === "audio") && <section className="volcano-video-image-field" aria-label="参考音频">
+        <strong>参考音频</strong>{previews("audio")}
+      </section>}
       </div>
+      {submissionNotice(editor)}
       <footer className="volcano-video-form-footer">
         <span>{drafts.length ? `${drafts.length} 个批量草稿` : ""}</span>
         <div>
-          <button className="secondary" type="button" disabled={submitting || readingImage || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
-          <button className="primary" type="submit" disabled={submitting || readingImage || !capabilities?.configured || (!prompt.trim() && !referenceImages.length && !references.length)}>
+          <button className="secondary" type="button" disabled={locked || needsUpload || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
+          <button className="primary" type="submit" disabled={locked || !!storageError || !capabilities?.configured || !modelInfo || !hasContent || needsUpload}>
             {submitting ? <Loader2 className="spin" size={17} /> : <Play size={16} fill="currentColor" />}{submitting ? "提交中" : "开始生成"}
           </button>
         </div>
       </footer>
-    </form>
+    </form>}
 
     {templates.length > 0 && <section className="panel volcano-video-form" aria-label="样片模板">
       <div className="volcano-video-image-heading"><div><strong>样片模板</strong><span>选择样片后可修改提示词、参数和参考素材，再创建新任务。</span></div></div>
       {templates.map(template => <article className="volcano-video-image-preview" key={template.id}>
         <div><strong>{template.name}</strong><span>{template.owner} · {template.shared ? "团队共享" : "个人"}{template.missingAssetCount ? ` · ${template.missingAssetCount} 个素材不可用` : ""}</span></div>
-        <button className="secondary" type="button" disabled={submitting || readingImage} onClick={() => void applyTemplate(template)}>使用样片</button>
+        <button className="secondary" type="button" disabled={locked} onClick={() => void applyTemplate(template)}>使用样片</button>
         {template.canEdit && <><button className="secondary" type="button" disabled={busyTaskId === template.id} onClick={() => void changeTemplate(template, false)}>{template.shared ? "取消共享" : "共享"}</button><button className="ghost" type="button" disabled={busyTaskId === template.id} onClick={() => void changeTemplate(template, true)}>删除</button></>}
       </article>)}
     </section>}
 
     {drafts.length > 0 && <section className="panel volcano-video-form" aria-label="批量视频任务">
-      <div className="volcano-video-image-heading"><div><strong>批量任务（{drafts.length}/10）</strong><span>每条任务保留各自的提示词、模型、参数和参考图。</span></div><button className="primary" type="button" disabled={submitting || !capabilities?.configured || !drafts.some(item => !item.uncertain)} onClick={() => void submitDrafts()}>{submitting ? "正在提交" : "批量提交"}</button></div>
+      <div className="volcano-video-image-heading"><div><strong>批量任务（{drafts.length}/10）</strong><span>每条任务保留各自的提示词、模型、参数和参考图。</span></div><button className="primary" type="button" disabled={submitting || readingImage || !!storageError || !capabilities?.configured || !readyDrafts.length} onClick={() => void submitDrafts()}>{submitting ? "正在提交" : "批量提交"}</button></div>
       {drafts.map((draft, index) => <article className="volcano-video-image-preview" key={draft.id}>
-        <div><strong>任务 {index + 1} · {draft.model} · {draft.duration} 秒 · {draft.referenceImages.length + draft.references.filter(item => item.type === "image").length} 张图 · {draft.references.filter(item => item.type === "video").length} 个视频参考</strong><span>{draft.prompt}</span>{draft.error && <span role="alert">{draft.error}</span>}</div>
-        <button className="secondary" type="button" disabled={submitting || draft.uncertain} onClick={() => editDraft(draft)}>编辑</button>
-        <button className="ghost" type="button" disabled={submitting} onClick={() => setDrafts(current => current.filter(item => item.id !== draft.id))}>移除</button>
+        <div><strong>任务 {index + 1} · {draft.model} · {draft.duration} 秒 · {draft.referenceImages.length + draft.references.filter(item => item.type === "image").length} 张图 · {draft.references.filter(item => item.type === "video").length} 个视频参考</strong><span>{draft.prompt}</span>{submissionNotice(draft)}</div>
+        <button className="secondary" type="button" disabled={locked || !!draft.pending} onClick={() => editDraft(draft)}>编辑</button>
+        <button className="ghost" type="button" disabled={submitting || !!draft.pending} onClick={() => void update(previous => ({ ...previous, drafts: previous.drafts.filter(item => item.id !== draft.id) }))}>移除</button>
       </article>)}
     </section>}
 
@@ -535,12 +640,17 @@ export function VolcanoVideoWorkspace({ adminUsage }: { adminUsage?: ReactNode }
             {task.input.firstFrameImage && <p className="volcano-video-task-image"><ImagePlus size={14} />首帧图片：{task.input.firstFrameImage.fileName || "已上传"}</p>}
             <span className="volcano-video-task-settings">{RATIO_LABELS[task.input.ratio] || task.input.ratio} · {task.input.duration === -1 ? "智能时长" : `${task.input.duration} 秒`} · {task.input.resolution} · {task.input.generateAudio ? "有声" : "无声"}</span>
             {task.error && <p className="volcano-video-task-error">{task.error}</p>}
+            {task.submissionUncertain && <p className="volcano-video-task-warning">上游提交结果未确认，可能已计费，请勿重复提交。核对上游状态不会创建新任务。仍未确认时请联系管理员核对任务编号 {task.id}。</p>}
+            {task.missingReferences && !task.submissionUncertain && <p className="volcano-video-task-warning">原参考素材已过期或不可访问。{task.resumeAvailable ? "恢复已有结果无需重新上传。" : "请复用提示词和参数并重新上传素材。"}</p>}
+            {checkResult?.id === task.id && <p role={checkResult.failed ? "alert" : "status"}>{checkResult.message}</p>}
             {task.warning && <p className="volcano-video-task-warning">{task.warning}</p>}
             {task.providerUsage?.total_tokens && <small className="volcano-video-usage">本次用量 {task.providerUsage.total_tokens.toLocaleString()} tokens</small>}
             <div className="volcano-video-task-actions">
               {task.status === "done" && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void saveTemplate(task)}>保存为样片</button>}
               {(task.status === "queued" || task.status === "running") && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void cancel(task)}><X size={15} />取消</button>}
-              {task.status === "error" && !task.submissionUncertain && (task.resumeAvailable || task.retryable !== false) && <button className="secondary" type="button" disabled={busyTaskId === task.id || activeTasks} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
+              {task.missingReferences && !task.submissionUncertain && <button className="secondary" type="button" disabled={locked} onClick={() => reuseSettings(task)}>复用提示词和参数</button>}
+              {task.submissionUncertain && <button className="secondary" type="button" disabled={!!busyTaskId} onClick={() => void reconcile(task.id)}><RefreshCw size={15} />核对上游状态</button>}
+              {canRetryOrResume(task) && <button className="secondary" type="button" disabled={busyTaskId === task.id || (!task.resumeAvailable && activeTasks)} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
               {task.results[0]?.url && <a className="secondary" href={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} download><Download size={15} />下载视频</a>}
             </div>
           </div>

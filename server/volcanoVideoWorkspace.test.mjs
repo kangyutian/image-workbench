@@ -1,0 +1,262 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { after, before, test } from "node:test";
+import { buildSync } from "esbuild";
+
+// Optional offline browser suite. Set VOLCANO_TEST_BROWSER to a Chromium executable
+// with Playwright available to Node. Everything, including the document, is intercepted.
+const executablePath = process.env.VOLCANO_TEST_BROWSER;
+const browserTest = executablePath ? test : test.skip;
+let browser, bundle;
+before(async () => {
+  if (!executablePath) return;
+  const { chromium } = createRequire(import.meta.url)("playwright");
+  browser = await chromium.launch({ executablePath, args: ["--host-resolver-rules=MAP * ~NOTFOUND"] });
+  bundle = buildSync({
+    stdin: { loader: "tsx", resolveDir: process.cwd(), contents: `
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import { VolcanoVideoWorkspace } from "./src/VolcanoVideoWorkspace";
+      const root = createRoot(document.querySelector("main"));
+      window.show = scope => root.render(<React.StrictMode>
+        {scope && <VolcanoVideoWorkspace draftScope={scope} adminUsage={<div>测试用量</div>}
+          onManageKeys={() => document.title = "manage"} />}
+      </React.StrictMode>);
+      window.show("account-A");
+    ` },
+    bundle: true, write: false, jsx: "automatic",
+  }).outputFiles[0].text;
+});
+after(async () => browser?.close());
+
+const settings = { model: "doubao-seedance-2.0", prompt: "原提示", ratio: "16:9", duration: 6, resolution: "480p", generateAudio: false };
+const task = { id: "task-1", kind: "video", status: "queued", createdAt: "2026-01-02T00:00:00Z", input: settings, results: [], error: "" };
+const model = { id: settings.model, label: "测试模型", minDuration: 4, maxDuration: 15, maxImages: 9, maxVideos: 3, maxAudios: 3, resolutions: ["480p", "720p"] };
+const assets = [
+  { id: "photo", name: "照片.png", mimeType: "image/png", kind: "image", url: "/photo" },
+  { id: "clip", name: "镜头.mp4", mimeType: "video/mp4", kind: "video", url: "/clip", durationSeconds: 4 },
+];
+const image = { name: "test.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64") };
+
+async function setup(t, options = {}) {
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(3000);
+  t.after(() => page.close());
+  const posts = [], lookups = [], stages = [], errors = [];
+  const actions = [];
+  page.on("pageerror", error => errors.push(error.message));
+  t.after(() => assert.deepEqual(errors, []));
+  page.on("dialog", dialog => dialog.accept());
+  await page.route("**/*", async route => {
+    const req = route.request(), path = new URL(req.url()).pathname;
+    const reply = (json, status = 200) => route.fulfill({ status, json });
+    if (path === "/") return route.fulfill({ contentType: "text/html", body: '<meta charset="utf-8"><main></main><script src="/client.js"></script>' });
+    if (path === "/client.js") return route.fulfill({ contentType: "text/javascript", body: bundle });
+    if (path.endsWith("/capabilities")) return reply({ capabilities: {
+      configured: true, models: [model], provider: "cme", ratios: ["9:16", "16:9"], ...options.capabilities,
+    } });
+    if (path.endsWith("/templates")) return reply({ templates: [] });
+    if (path.endsWith("/references")) return reply({ assets });
+    if (path.endsWith("/canvases")) return reply({ canvases: [] });
+    if (path.endsWith("/tasks") && req.method() === "GET") return reply({ tasks: options.tasks || [] });
+    if (path.endsWith("/reconcile") || path.endsWith("/retry")) {
+      actions.push([req.method(), path]);
+      if (options.conflict) return reply({ message: "暂无法确认，请稍后核对" }, 409);
+      return reply({ task, message: "已找到上游任务" });
+    }
+    if (path.endsWith("/stage-image")) {
+      const { dataUrl, ...media } = req.postDataJSON().media;
+      stages.push(dataUrl);
+      if (options.failStage === stages.length) return reply({ message: "暂存失败" }, 500);
+      return reply({ media: { ...media, stagedUploadId: "upload-" + stages.length } });
+    }
+    if (path.endsWith("/tasks") && req.method() === "POST") {
+      posts.push(req.postData());
+      if (options.losePost === posts.length) return route.abort();
+      return reply({ task: { ...task, input: req.postDataJSON() } });
+    }
+    if (path.includes("/submissions/")) {
+      lookups.push(path.split("/").at(-1));
+      if (options.lookup === "offline") return route.abort();
+      return options.lookup === "found" ? reply({ task }) : reply({}, 404);
+    }
+    return route.abort();
+  });
+  if (options.noStorage) await page.addInitScript(() => Object.defineProperty(window, "indexedDB", { value: undefined }));
+  await page.goto("https://volcano.invalid/");
+  const prompt = page.getByLabel("提示词", { exact: true });
+  const button = name => page.getByRole("button", { name, exact: true });
+  const upload = files => page.locator('input[accept="image/*"]').setInputFiles(files);
+  const expectPrompt = value => page.waitForFunction(expected => document.querySelector("textarea")?.value === expected, value);
+  return { page, posts, lookups, stages, actions, prompt, button, upload, expectPrompt };
+}
+
+browserTest("local blobs and editor settings survive reload and stay separate across account and module changes", async t => {
+  const { page, prompt, button, upload, expectPrompt } = await setup(t);
+  await prompt.fill("批量A");
+  await upload({ ...image, buffer: Buffer.concat([image.buffer, Buffer.alloc(6 * 1024 * 1024)]) });
+  await button("加入批量任务").click();
+  await page.getByLabel("比例").selectOption("16:9");
+  await prompt.fill("编辑A");
+  await page.evaluate(() => window.show("account-B"));
+  await expectPrompt("");
+  assert.equal(await page.getByText("批量A").count(), 0);
+  await prompt.fill("编辑B");
+  await page.evaluate(() => window.show(null));
+  await prompt.waitFor({ state: "detached" });
+  await page.evaluate(() => window.show("account-B"));
+  await expectPrompt("编辑B");
+  await page.reload();
+  await expectPrompt("编辑A");
+  assert.equal(await page.getByLabel("比例").inputValue(), "16:9");
+  await prompt.fill("");
+  await button("编辑").click();
+  await expectPrompt("批量A");
+  await page.getByText("6.0 MB").waitFor();
+});
+
+browserTest("mixed references stay in their own sections and mentions follow library images when uploads shift", async t => {
+  const { page, prompt, upload, button, expectPrompt } = await setup(t);
+  await prompt.fill("@");
+  await page.getByRole("option", { name: /照片/ }).click();
+  assert.equal(await prompt.inputValue(), "@图片1");
+  await prompt.fill("@图片1 @");
+  await page.getByRole("option", { name: /镜头/ }).click();
+  assert.equal(await prompt.inputValue(), "@图片1 @视频1");
+  await upload(image);
+  assert.equal(await prompt.inputValue(), "@图片2 @视频1");
+  const images = page.getByRole("region", { name: "参考图片" });
+  await images.getByText(/@图片2.*照片/).waitFor();
+  await page.getByRole("region", { name: "参考视频" }).getByText(/@视频1.*镜头/).waitFor();
+  await button("移除图片1").click();
+  await expectPrompt("@图片1 @视频1");
+  await page.reload();
+  await images.locator('img[src="/photo"]').waitFor();
+  await page.locator('video[src="/clip"]').waitFor();
+});
+
+browserTest("a lost POST is checked, never automatically repeated, and can replay the identical staged payload after reload", async t => {
+  const { page, prompt, button, upload, posts, lookups, stages, expectPrompt } = await setup(t, { losePost: 1 });
+  await prompt.fill("单笔");
+  await upload(image);
+  await button("开始生成").click();
+  await button("按原编号重发").waitFor();
+  const original = JSON.parse(posts[0]);
+  assert.deepEqual(lookups, [original.idempotencyKey]);
+  assert.equal(original.referenceImages[0].stagedUploadId, "upload-1");
+  await page.reload();
+  await expectPrompt("单笔");
+  assert.equal(await prompt.isEditable(), false);
+  assert.equal(posts.length, 1);
+  await button("按原编号重发").click();
+  await expectPrompt("");
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.equal(stages.length, 1);
+  await page.reload();
+  await expectPrompt("");
+});
+
+browserTest("batch keeps only unresolved items, blocks bulk replay, and recovers by lookup alone", async t => {
+  const options = { losePost: 1, lookup: "offline" };
+  const { page, prompt, button, posts, lookups } = await setup(t, options);
+  for (const text of ["待核对", "已收到"]) {
+    await prompt.fill(text);
+    await button("加入批量任务").click();
+  }
+  await button("批量提交").click();
+  await button("核对提交状态").waitFor();
+  await page.locator(".volcano-video-task").waitFor();
+  assert.equal(posts.length, 2);
+  assert.notEqual(JSON.parse(posts[0]).idempotencyKey, JSON.parse(posts[1]).idempotencyKey);
+  assert.equal(await button("批量提交").isDisabled(), true);
+  await page.reload();
+  await page.getByText("待核对", { exact: true }).waitFor();
+  options.lookup = "found";
+  await button("核对提交状态").click();
+  await button("批量提交").waitFor({ state: "detached" });
+  assert.equal(posts.length, 2);
+  assert.deepEqual([...new Set(lookups)], [JSON.parse(posts[0]).idempotencyKey]);
+});
+
+browserTest("a failed pre-POST write leaves the unsent editor editable with a visible save error", async t => {
+  const { page, prompt, button, posts } = await setup(t);
+  await prompt.fill("存储已满");
+  await page.evaluate(() => {
+    IDBObjectStore.prototype.put = () => { throw new DOMException("Full", "QuotaExceededError"); };
+  });
+  await button("开始生成").click();
+  await page.getByText(/草稿保存失败/).waitFor();
+  assert.equal(posts.length, 0);
+  assert.equal(await prompt.isEditable(), true);
+  assert.equal(await button("核对提交状态").count(), 0);
+});
+
+browserTest("a partial upload failure keeps already staged media across reload", async t => {
+  const { page, prompt, button, posts, upload, expectPrompt } = await setup(t, { failStage: 2 });
+  await prompt.fill("两张图片");
+  await upload([image, { ...image, name: "second.png" }]);
+  await button("开始生成").click();
+  await page.getByText(/暂存失败/).waitFor();
+  assert.equal(posts.length, 0);
+  await page.reload();
+  await expectPrompt("两张图片");
+  await button("开始生成").click();
+  await expectPrompt("");
+  assert.deepEqual(JSON.parse(posts[0]).referenceImages.map(item => item.stagedUploadId), ["upload-1", "upload-3"]);
+});
+
+browserTest("missing references require new uploads and uncertain tasks have no blind retry", async t => {
+  const { page, prompt, button, upload, posts } = await setup(t, { tasks: [
+    { ...task, status: "error", missingReferences: true, input: { ...settings, referenceImages: [{ fileName: "expired.png" }] } },
+    { ...task, id: "task-2", status: "error", submissionUncertain: true },
+  ] });
+  await page.locator(".volcano-video-task").first().waitFor();
+  assert.equal(await button("重试").count(), 0);
+  await page.getByText(/请勿重复提交/).waitFor();
+  await button("复用提示词和参数").click();
+  assert.equal(await prompt.inputValue(), "原提示");
+  assert.equal(await button("开始生成").isDisabled(), true);
+  await upload(image);
+  await button("开始生成").click();
+  await page.waitForFunction(() => !document.querySelector("textarea").value);
+  const { idempotencyKey, referenceImages, references, ...submitted } = JSON.parse(posts[0]);
+  assert.deepEqual(submitted, settings);
+  assert.equal(referenceImages[0].fileName, "test.png");
+});
+
+browserTest("an uncertain row keeps the check action on 409, then shows the returned task and message without retry", async t => {
+  const options = { tasks: [{ ...task, status: "error", submissionUncertain: true }], conflict: true };
+  const { page, button, posts, actions } = await setup(t, options);
+  await button("核对上游状态").click();
+  await page.getByText("暂无法确认，请稍后核对").waitFor();
+  options.conflict = false;
+  await button("核对上游状态").click();
+  await page.getByText("已找到上游任务").waitFor();
+  await page.getByText("排队中", { exact: true }).waitFor();
+  assert.equal(await button("核对上游状态").count(), 0);
+  assert.equal(posts.length, 0);
+  assert.deepEqual(actions, Array(2).fill(["POST", "/workbench/volcano-video/tasks/task-1/reconcile"]));
+});
+
+browserTest("recovering an existing result does not require expired references or an idle queue", async t => {
+  const { page, button, posts, actions } = await setup(t, { tasks: [
+    { ...task, status: "error", missingReferences: true, retryable: false, resumeAvailable: true },
+    { ...task, id: "task-2", status: "running" },
+  ] });
+  await button("恢复结果").click();
+  await page.getByText("排队中", { exact: true }).waitFor();
+  assert.equal(posts.length, 0);
+  assert.deepEqual(actions, [["POST", "/workbench/volcano-video/tasks/task-1/retry"]]);
+});
+
+browserTest("restore failure is visible and the key callback and usage view remain usable", async t => {
+  const { page, button } = await setup(t, { noStorage: true, capabilities: { configured: false, configurationMessage: "请绑定测试密钥" } });
+  await page.getByText(/草稿恢复失败/).waitFor();
+  await page.getByText("请绑定测试密钥").waitFor();
+  await button("管理密钥").click();
+  assert.equal(await page.title(), "manage");
+  await button("账号用量").click();
+  await page.getByText("测试用量").waitFor();
+  await button("视频画布").click();
+  await page.getByText("视频创作画布", { exact: true }).waitFor();
+});
