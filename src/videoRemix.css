@@ -1,0 +1,63 @@
+.video-remix-workspace {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.video-remix-workspace fieldset {
+  margin: 0;
+  min-width: 0;
+}
+
+.video-remix-workspace .video-remix-project-picker select {
+  min-width: 0;
+  max-width: min(360px, 45vw);
+}
+
+.video-remix-workspace .video-remix-project-picker button,
+.video-remix-workspace .video-remix-project-settings label { white-space: nowrap; }
+
+.video-remix-workspace .video-remix-project-settings select { width: auto; }
+
+.video-remix-workspace .video-remix-analysis,
+.video-remix-workspace .video-remix-script-actions,
+.video-remix-workspace .video-remix-matrix-actions,
+.video-remix-workspace .video-remix-script-list-heading {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1120px) {
+  .video-remix-workspace .video-remix-matrix-settings { display: none; }
+  .video-remix-workspace .video-remix-shot-row { min-width: 0; }
+  .video-remix-workspace .video-remix-shot-main {
+    grid-template-columns: 32px minmax(0, 1fr) repeat(2, minmax(0, 140px));
+  }
+
+  .video-remix-shot-main > textarea,
+  .video-remix-shot-main .shot-status-actions { grid-column: 1 / -1; }
+  .video-remix-workspace .video-remix-shot-expanded { flex-wrap: wrap; padding-left: 14px; }
+}
+
+@media (max-width: 760px) {
+  .video-remix-workspace .video-remix-steps {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(94px, 1fr));
+  }
+  .video-remix-workspace .video-remix-step { min-width: 0; }
+  .video-remix-workspace .video-remix-step > i { display: none; }
+  .video-remix-workspace .video-remix-project-picker { min-width: 0; flex-wrap: wrap; }
+  .video-remix-workspace .video-remix-project-picker select { max-width: none; }
+  .video-remix-workspace .video-remix-project-settings label { width: 100%; justify-content: space-between; }
+  .video-remix-workspace .video-remix-project-settings select { width: 70%; min-width: 0; }
+  .video-remix-workspace .video-remix-script,
+  .video-remix-workspace .video-remix-upload,
+  .video-remix-workspace .video-remix-analysis { padding: 12px; }
+  .video-remix-workspace .video-remix-shot-main {
+    grid-template-columns: 36px minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .video-remix-shot-main .shot-number { grid-column: 2 / -1; }
+  .video-remix-shot-main .original-frame { grid-column: 1 / 3; }
+  .video-remix-workspace .shot-media video { object-fit: contain; }
+  .video-remix-workspace .video-remix-shot-main > textarea { font-size: 14px; }
+  .video-remix-workspace .video-remix-script-shot-actions .ghost,
+  .video-remix-workspace .shot-expand { min-height: 40px; min-width: 36px; }
+}
