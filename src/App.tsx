@@ -397,7 +397,7 @@ function createVideoDraft(): VideoDraft {
   return { id: createId(), modelId: "seedance-2-mini-image-to-video", prompt: "", startImage: null, endImage: null, motionVideo: null, status: "idle", error: "" };
 }
 
-function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: ReactNode }) {
+function App({ user, volcanoUsage, onManageKeys, onGuide }: { user: WorkbenchUser; volcanoUsage?: ReactNode; onManageKeys?: () => void; onGuide: () => void }) {
   const [provider, setProvider] = useState<ProviderId>("image2");
   const [nanoModel, setNanoModel] = useState<NanoModelId>(DEFAULT_IMAGE2_MODEL);
   const [aspectRatio, setAspectRatio] = useState("9:16");
@@ -486,76 +486,76 @@ function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: React
   const videoEndImageReadGuardRef = useRef(createLatestRequestGuard());
 
   const isAnyRunning = tasks.some((task) => task.status === "running");
-  const activeImageCount = tasks.filter((task) => task.status === "running").length;
-  const activeVideoCount = videoTasks.filter((task) => task.status === "queued" || task.status === "running" || task.status === "cancel_requested").length;
   const videoAllowsEndFrame = maxVideoReferenceImages(videoModel) === 2;
-  const resultCount = tasks.reduce((sum, task) => sum + task.results.length, 0);
   const remainingSlots = Math.max(0, MAX_TASKS - tasks.length);
   const currentAspectOptions = aspectOptionsFor(provider, nanoModel);
   const currentResolutionOptions = resolutionOptionsFor(provider, nanoModel);
-  const batchEstimate = estimateCost({
-    provider,
-    nanoModel,
-    images: [],
-    quality,
-    resolution,
-    count: Math.max(1, tasks.length || 1) * count,
-  });
+  const [suiteEdits, setSuiteEdits] = useState<Record<string, string>>({});
+  const [saveState, setSaveState] = useState<Record<string, string>>({});
+  const pendingEdits = useRef<Record<string, string>>({});
+  const savingSuites = useRef(new Map<string, Promise<boolean>>());
+  const [refreshWarning, setRefreshWarning] = useState("");
+  const isPending = (task: {status: string}) => ["running", "queued", "cancel_requested"].includes(task.status);
+  const refreshActive = creationKind === "video" ? videoTasks.some(isPending)
+    : creationKind === "cutout" ? cutoutTasks.some(isPending)
+    : creationKind === "suite" && productSuites.some(suite => isPending(suite) || suite.items.some(isPending));
 
   useEffect(() => {
+    setRefreshWarning("");
+    if (!availableModules.includes(creationKind) || !["video", "cutout", "suite"].includes(creationKind)) return;
     let mounted = true;
+    let inFlight = false;
+    let timer: number;
     async function refresh() {
+      window.clearTimeout(timer);
+      if (!mounted || inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
+      let failed = false;
       try {
-        const next = await loadVideoTasks();
-        if (mounted) setVideoTasks(next);
+        if (creationKind === "suite") {
+          const next = await loadProductSuites();
+          if (mounted) setProductSuites(current => {
+            const original = new Map(current.map(suite => [suite.id, suite]));
+            return next.map(suite => {
+              const old = original.get(suite.id);
+              return old && old.updatedAt > suite.updatedAt ? old : suite;
+            });
+          });
+        } else if (creationKind === "video") {
+          const next = await loadVideoTasks();
+          if (mounted) setVideoTasks(next);
+        } else {
+          const next = await loadCutoutTasks();
+          if (mounted) setCutoutTasks(next);
+        }
+        if (mounted) setRefreshWarning("");
       } catch {
-        // The workbench remains usable if a transient task refresh fails.
+        failed = true;
+        if (mounted) setRefreshWarning("任务列表暂时无法刷新，稍后会自动重试。");
+      } finally {
+        inFlight = false;
+        if (mounted && (refreshActive || failed)) timer = window.setTimeout(refresh, failed ? 15000 : 5000);
       }
     }
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 2000);
-    return () => { mounted = false; window.clearInterval(timer); };
-  }, []);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      mounted = false;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [creationKind, refreshActive]);
 
   useEffect(() => {
+    if (creationKind !== "suite" || !availableModules.includes("suite")) return;
     let mounted = true;
-    async function refresh() {
-      try {
-        const next = await loadProductSuites();
-        if (mounted) setProductSuites(next);
-      } catch {
-        // Keep the suite form usable if the task refresh is temporarily unavailable.
-      }
-    }
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 5000);
-    return () => { mounted = false; window.clearInterval(timer); };
-  }, []);
-
-  useEffect(() => {
-    let mounted = true;
-    void loadProductSuitePromptSets().then((promptSets) => {
+    void loadProductSuitePromptSets().then(promptSets => {
       if (mounted) setSuitePromptSets(promptSets);
     }).catch(() => {
-      if (mounted) setSuitePromptSetError("提示词版本暂时无法加载；系统默认文案仍可使用。");
+      if (mounted) setSuitePromptSetError("提示词版本暂时无法加载，仍可使用系统默认文案。");
     });
     return () => { mounted = false; };
-  }, []);
-
-  useEffect(() => {
-    let mounted = true;
-    async function refresh() {
-      try {
-        const next = await loadCutoutTasks();
-        if (mounted) setCutoutTasks(next);
-      } catch {
-        // Keep the creation form usable during a transient refresh failure.
-      }
-    }
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 2000);
-    return () => { mounted = false; window.clearInterval(timer); };
-  }, []);
+  }, [creationKind]);
 
   function updateVideoTask(next: VideoTask) {
     setVideoTasks((current) => [next, ...current.filter((task) => task.id !== next.id)]);
@@ -726,6 +726,7 @@ function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: React
 
   async function retryProductSuiteSlot(suiteId: string, slot: ProductSuiteSlot) {
     try {
+      if (!await flushSuiteEdits(suiteId)) return;
       const next = await retryProductSuiteItem(suiteId, slot);
       setProductSuites((current) => [next, ...current.filter((item) => item.id !== next.id)]);
     } catch (error) {
@@ -747,13 +748,41 @@ function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: React
     }
   }
 
-  async function saveProductSuitePrompt(suiteId: string, slot: ProductSuiteSlot, prompt: string) {
-    try {
-      const next = await updateProductSuitePrompts(suiteId, { [slot]: prompt });
-      setProductSuites((current) => current.map((item) => item.id === next.id ? next : item));
-    } catch (error) {
-      setSuiteError(error instanceof Error ? error.message : "文案保存失败。");
-    }
+  function editSuitePrompt(suiteId: string, slot: ProductSuiteSlot, prompt: string) {
+    const key = suiteId + "/" + slot;
+    pendingEdits.current[key] = prompt;
+    setSuiteEdits({ ...pendingEdits.current });
+    setSaveState(current => ({ ...current, [key]: "未保存" }));
+  }
+
+  async function flushSuiteEdits(suiteId: string): Promise<boolean> {
+    const pending = savingSuites.current.get(suiteId);
+    if (pending) return pending;
+    const save = async () => {
+      while (true) {
+        const edits = Object.entries(pendingEdits.current).filter(([key]) => key.startsWith(suiteId + "/"));
+        if (!edits.length) return true;
+        const updateStatus = (label: string) => setSaveState(current => ({
+          ...current, ...Object.fromEntries(edits.map(([key]) => [key, label])),
+        }));
+        updateStatus("保存中…");
+        try {
+          const prompts = Object.fromEntries(edits.map(([key, value]) => [key.split("/")[1], value]));
+          const next = await updateProductSuitePrompts(suiteId, prompts);
+          setProductSuites(current => current.map(item => item.id === suiteId && item.updatedAt <= next.updatedAt ? next : item));
+          for (const [key,value] of edits) if (pendingEdits.current[key] === value) delete pendingEdits.current[key];
+          setSuiteEdits({ ...pendingEdits.current });
+          updateStatus("已保存");
+        } catch (cause) {
+          updateStatus("保存失败");
+          setSuiteError(cause instanceof Error ? cause.message : "文案保存失败，请重新保存。");
+          return false;
+        }
+      }
+    };
+    const operation = save().finally(() => savingSuites.current.delete(suiteId));
+    savingSuites.current.set(suiteId, operation);
+    return operation;
   }
 
   function addVideoDraft() {
@@ -1298,7 +1327,7 @@ function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: React
                 <div className="suite-model-reference-card">
                   <div className="suite-section-heading"><strong>模特参考图</strong><span>{suiteModelReference ? "已锁定人物外观" : "不作为服装来源"}</span></div>
                   {suiteModelReference ? <div className="suite-model-reference-preview"><img src={suiteModelReference.dataUrl} alt="模特参考图" /><div><strong>{suiteModelReference.fileName}</strong><span>将由 Sol 分析可见人物特征，且不会作为服装来源。</span></div><button className="ghost" type="button" onClick={() => setSuiteModelReference(null)}><Trash2 size={16} />移除</button></div> : <div className="suite-model-reference-empty"><UploadCloud size={22} /><span>上传一张模特参考图，自动分析脸型、发型、肤色和身材比例</span></div>}
-                  <button className="secondary" type="button" onClick={() => suiteModelReferenceInputRef.current?.click()}>{suiteModelReference ? "替换模特参考图" : "上传模特参考图"}</button>
+                  <button className="secondary" type="button" aria-label={suiteModelReference ? "替换模特参考图" : "上传模特参考图"} onClick={() => suiteModelReferenceInputRef.current?.click()}>{suiteModelReference ? "替换模特参考图" : "上传模特参考图"}</button>
                   <input ref={suiteModelReferenceInputRef} type="file" accept="image/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void readSuiteFile(file).then(setSuiteModelReference).catch((error) => setSuiteError(error.message)); event.currentTarget.value = ""; }} />
                 </div>
               </details>
@@ -1372,7 +1401,17 @@ function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: React
       <div className="mode-banner"><div><p className="eyebrow">Suite Queue</p><h2>商品套图任务</h2></div><span>固定 4 张，统一背景和模型；每张文案可独立编辑。</span></div>
       {productSuites.length === 0 ? <div className="panel empty-state task-empty-state"><ImagePlus size={30} /><strong>还没有商品套图任务</strong><span>上传商品图并开始生成后，结果会显示在这里。</span></div> : <div className="product-suite-list">{productSuites.map((suite) => <article className="panel product-suite-task-card" key={suite.id}>
         <div className="suite-task-heading"><div><p className="eyebrow">Product Detail Suite</p><h3>{suite.input.productName || "未命名商品"}</h3><span className={`status-pill status-${suite.status === "done" ? "done" : suite.status === "error" ? "error" : suite.status === "partial" ? "error" : "running"}`}>{suite.status === "queued" ? "排队中" : suite.status === "running" ? "生成中" : suite.status === "partial" ? "部分完成" : suite.status === "done" ? "已完成" : "失败"}</span></div><div className="suite-task-heading-actions">{suite.recovery?.canRecoverBackground && <><input ref={(element) => { suiteRecoveryInputRefs.current[suite.id] = element; }} type="file" accept="image/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void recoverProductSuiteBackground(suite.id, file); event.currentTarget.value = ""; }} /><button className="secondary" type="button" disabled={suiteRecoveringId === suite.id} onClick={() => suiteRecoveryInputRefs.current[suite.id]?.click()}>{suiteRecoveringId === suite.id ? <Loader2 className="spin" size={16} /> : <UploadCloud size={16} />}补传背景并继续</button></>}{suite.items.some((item) => item.resultUrl) && <a className="secondary" href={productSuiteZipUrl(suite.id)}><Download size={16} />下载整套 ZIP</a>}</div></div>
-        <div className="product-suite-item-grid">{productSuiteSlots.map((definition) => { const item = suite.items.find((candidate) => candidate.slot === definition.slot); if (!item) return null; return <article className="product-suite-item-card" key={item.slot}><div className="suite-item-heading"><div><p className="eyebrow">{definition.eyebrow}</p><h4>{definition.label}</h4></div><span className={`status-pill status-${item.status === "done" ? "done" : item.status === "error" ? "error" : "running"}`}>{item.status === "queued" ? "排队中" : item.status === "running" ? "生成中" : item.status === "done" ? "已完成" : "失败"}</span></div><textarea value={item.prompt} onChange={(event) => setProductSuites((current) => current.map((currentSuite) => currentSuite.id === suite.id ? { ...currentSuite, items: currentSuite.items.map((currentItem) => currentItem.slot === item.slot ? { ...currentItem, prompt: event.target.value } : currentItem) } : currentSuite))} onBlur={(event) => void saveProductSuitePrompt(suite.id, item.slot, event.target.value)} rows={4} /><div className="suite-item-actions"><button className="ghost" type="button" onClick={() => { const prompt = item.defaultPrompt || item.prompt; setProductSuites((current) => current.map((currentSuite) => currentSuite.id === suite.id ? { ...currentSuite, items: currentSuite.items.map((currentItem) => currentItem.slot === item.slot ? { ...currentItem, prompt } : currentItem) } : currentSuite)); void saveProductSuitePrompt(suite.id, item.slot, prompt); }}><RefreshCcw size={15} />恢复默认文案</button>{item.resultUrl && <a className="secondary" href={item.resultUrl} target="_blank" rel="noreferrer"><Download size={15} />下载图片</a>}{item.status === "error" && <button className="ghost" type="button" onClick={() => void retryProductSuiteSlot(suite.id, item.slot)}><RefreshCcw size={15} />{item.slot === "model-front" ? "重生成三视图" : "单张重试"}</button>}</div>{item.resultUrl ? <img className="suite-result-preview" src={item.resultUrl} alt={definition.label} /> : <div className="empty-state suite-result-empty"><Loader2 className={item.status === "running" || item.status === "queued" ? "spin" : ""} size={24} /><span>{item.status === "error" ? item.error || "生成失败" : item.status === "queued" ? "等待共享执行槽位" : "正在生成"}</span></div>}</article>; })}</div>
+        <div className="product-suite-item-grid">{productSuiteSlots.map((definition) => { const item = suite.items.find((candidate) => candidate.slot === definition.slot); if (!item) return null; const key = suite.id + "/" + item.slot;
+          return <article className="product-suite-item-card" key={item.slot}><div className="suite-item-heading"><div><p className="eyebrow">{definition.eyebrow}</p><h4>{definition.label}</h4></div><span className={`status-pill status-${item.status === "done" ? "done" : item.status === "error" ? "error" : "running"}`}>{item.status === "queued" ? "排队中" : item.status === "running" ? "生成中" : item.status === "done" ? "已完成" : "失败"}</span></div><textarea aria-label={definition.label + "提示词"} value={suiteEdits[key] ?? item.prompt} maxLength={16000}
+            onChange={event => editSuitePrompt(suite.id, item.slot, event.target.value)}
+            onBlur={() => void flushSuiteEdits(suite.id)} rows={4} />
+          <div className="suite-item-actions">
+            <span role="status">{saveState[key]}</span>
+            {saveState[key] === "保存失败" && <button type="button" className="secondary" onClick={() => void flushSuiteEdits(suite.id)}>重新保存</button>}
+            <button className="ghost" type="button" onClick={() => {
+              editSuitePrompt(suite.id, item.slot, item.defaultPrompt || item.prompt);
+              void flushSuiteEdits(suite.id);
+            }}><RefreshCcw size={15} />恢复默认文案</button>{item.resultUrl && <a className="secondary" href={item.resultUrl} target="_blank" rel="noreferrer"><Download size={15} />下载图片</a>}{item.status === "error" && <button className="ghost" type="button" disabled={isPending(suite)} onClick={() => void retryProductSuiteSlot(suite.id, item.slot)}><RefreshCcw size={15} />{item.slot === "model-front" ? "重生成三视图" : "单张重试"}</button>}</div>{item.resultUrl ? <img className="suite-result-preview" src={item.resultUrl} alt={definition.label} /> : <div className="empty-state suite-result-empty"><Loader2 className={item.status === "running" || item.status === "queued" ? "spin" : ""} size={24} /><span>{item.status === "error" ? item.error || "生成失败" : item.status === "queued" ? "等待执行" : "正在生成"}</span></div>}</article>; })}</div>
       </article>)}</div>}
     </section>;
   }
@@ -1381,6 +1420,9 @@ function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: React
     ? tasks.filter((task) => task.preset === "print-extraction")
     : tasks.filter((task) => task.preset !== "print-extraction");
 
+  const batchEstimate = visibleTasks.reduce((sum,task) => sum + estimateCost(task).total, 0);
+  const moduleTasks = creationKind === "video" ? videoTasks : creationKind === "cutout" ? cutoutTasks : creationKind === "suite" ? productSuites : visibleTasks;
+  const resultCount = moduleTasks.reduce((sum, task) => sum + ("items" in task ? task.items.filter(item => item.resultUrl).length : task.results.length), 0);
   const creationTitle = creationKind === "image" ? "图片创作" : creationKind === "video" ? "视频创作" : creationKind === "official-video" ? "火山官方视频" : creationKind === "print" ? "印花提取" : creationKind === "suite" ? "商品套图" : creationKind === "remix" ? "视频再生" : "产品抠图";
 
   return (
@@ -1397,16 +1439,17 @@ function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: React
           {availableModules.includes("remix") && <button className={creationKind === "remix" ? "active" : ""} aria-pressed={creationKind === "remix"} onClick={() => setCreationKind("remix")} type="button">视频再生</button>}
           {availableModules.includes("assets") && <button className={creationKind === "assets" ? "active" : ""} aria-pressed={creationKind === "assets"} onClick={() => setCreationKind("assets")} type="button">素材库</button>}
         </nav>
-        <div className="workbench-top-actions"><span>使用指南</span><span className="balance-badge">余额&nbsp; 1,250</span><span className="account-orb">W</span></div>
+        <div className="workbench-top-actions"><button type="button" onClick={onGuide}>使用指南</button><span title={user.username} className="account-orb">{user.username[0]?.toUpperCase()}</span></div>
       </header>
       {availableModules.length === 0 ? <p>当前账号尚未开通模块，请联系管理员。</p> : <div className={`workbench-layout ${creationKind === "image" ? "image-workbench-layout" : ""}`}>
         <div className="workbench-main">
+          {refreshWarning && <p role="status" className="inline-error">{refreshWarning}</p>}
           {creationKind !== "remix" && creationKind !== "official-video" && creationKind !== "assets" && <header className="topbar page-heading">
             <div><p className="eyebrow">AI Workbench</p><h1>{creationTitle}</h1><span className="page-subtitle">多任务并行创作，结果统一管理</span></div>
-            <div className="status-strip"><span>{tasks.length + videoTasks.length + cutoutTasks.length}/{MAX_TASKS} 个任务</span><span>{resultCount} 张结果图</span><span>运行中 {activeImageCount + activeVideoCount}</span></div>
+            <div className="status-strip"><span>{moduleTasks.length} 个任务</span><span>{resultCount} 个结果</span><span>运行中 {moduleTasks.filter(isPending).length}</span></div>
           </header>}
 
-      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace adminUsage={volcanoUsage} /> : creationKind === "image" ? <section className="image-batch-desk">
+      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace draftScope={user.accountId} onManageKeys={onManageKeys} adminUsage={volcanoUsage} /> : creationKind === "image" ? <section className="image-batch-desk">
         <div className="batch-heading">
           <div>
             <p className="eyebrow">Batch</p>
@@ -1530,9 +1573,9 @@ function App({ user, volcanoUsage }: { user: WorkbenchUser; volcanoUsage?: React
             </div>
 
             <div className="batch-price">
-              <strong>预计批量总价：{formatUsd(batchEstimate.total)}</strong>
+              <strong>预计批量总价：{formatUsd(batchEstimate)}</strong>
               <span>
-                按当前 {tasks.length || 1} 个任务、每个 {count} 张预估。实际以 WaveSpeedAI 任务记录为准。
+                按当前 {visibleTasks.length} 个任务的参数预估。实际以 WaveSpeedAI 任务记录为准。
               </span>
             </div>
           </div>

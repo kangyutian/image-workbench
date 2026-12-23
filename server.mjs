@@ -2379,8 +2379,8 @@ async function handleVolcanoVideoTaskRetry(req, res, owner) {
   }
 }
 
-function handleTasksList(res, owner) {
-  sendJson(res, 200, { tasks: taskStore.list(owner.accountId).filter((task) => !task.suiteId && task.kind !== "suite" && !isVolcanoVideoTask(task) && canUseModule(owner, moduleForTask(task)) && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicTask) });
+function handleTasksList(res, owner, module = null) {
+  sendJson(res, 200, { tasks: taskStore.list(owner.accountId).filter((task) => !task.suiteId && task.kind !== "suite" && !isVolcanoVideoTask(task) && (!module || moduleForTask(task) === module) && canUseModule(owner, moduleForTask(task)) && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(publicTask) });
 }
 
 function ownsTask(task, owner) {
@@ -2950,9 +2950,9 @@ function handleProductSuiteGet(req, res, owner) {
 async function handleProductSuitePatch(req, res, owner) {
   try {
     const id = decodeURIComponent(req.url.match(/^\/workbench\/product-suites\/([^/?]+)$/)?.[1] || "");
+    const body = await readJsonBody(req);
     const suite = productSuiteStore.get(id);
     if (!suite || !suiteOwnerMatches(suite, owner)) return sendJson(res, 404, { message: "Product suite not found." });
-    const body = await readJsonBody(req);
     const prompts = body?.prompts && typeof body.prompts === "object" ? body.prompts : {};
     const allowed = new Set(PRODUCT_SUITE_SLOTS.map((slot) => slot.slot));
     const items = suite.items.map((item) => allowed.has(item.slot) && typeof prompts[item.slot] === "string" ? { ...item, prompt: prompts[item.slot].trim().slice(0, MAX_PRODUCT_SUITE_PROMPT_LENGTH) } : item);
@@ -3415,9 +3415,21 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
-  if (req.url === "/workbench/tasks" && req.method === "GET") {
+  const taskDetail = req.url?.match(/^\/workbench\/tasks\/([a-zA-Z0-9_-]+)$/);
+  if (req.method === "GET" && taskDetail) {
+    const user = requireUser(req,res);
+    if (!user) return;
+    const task = taskStore.get(taskDetail[1]);
+    if (!task || !ownsTask(task,user) || task.suiteId || isVolcanoVideoTask(task) || !canUseModule(user,moduleForTask(task))) {
+      return sendJson(res,404,{message:"任务不存在或无权访问。"});
+    }
+    return sendJson(res,200,{task:publicTask(task)});
+  }
+
+  const taskList = req.url?.match(/^\/workbench\/tasks(?:\?module=(video|cutout))?$/);
+  if (taskList && req.method === "GET") {
     const user = requireUser(req, res);
-    if (user) handleTasksList(res, user);
+    if (user) handleTasksList(res, user, taskList[1]);
     return;
   }
 

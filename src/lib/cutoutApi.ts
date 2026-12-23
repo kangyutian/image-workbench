@@ -27,7 +27,7 @@ export async function createCutoutTask(input: CutoutTask["input"], image: Upload
 }
 
 export async function loadCutoutTasks() {
-  const body = await request("/workbench/tasks");
+  const body = await request("/workbench/tasks?module=cutout");
   return (Array.isArray(body.tasks) ? body.tasks : []).filter((task: unknown): task is CutoutTask => Boolean(
     task && typeof task === "object" && (task as { input?: { mode?: unknown } }).input?.mode === "product-cutout",
   ));

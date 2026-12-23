@@ -403,6 +403,10 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys }: WorkspacePro
     return <div className="volcano-video-alert" role="alert">
       <div>提交状态待核对（编号 {draft.id}）。任务可能已创建，请勿重复提交。{draft.error}</div>
       <button className="secondary" type="button" disabled={submitting || readingImage} onClick={() => void submitItems([draft], "check")}>核对提交状态</button>
+      {draft.id === editor.id && drafts.length < 10 && <button className="secondary" type="button" disabled={submitting || !!storageError}
+        onClick={() => void update(previous => ({ editor: newVideoDraft(previous.editor), drafts: [...previous.drafts, previous.editor] }))}>
+        保留待核对记录并新建
+      </button>}
       {draft.pending === "absent" && <button className="secondary" type="button" disabled={submitting || readingImage || !capabilities?.configured || !!storageError} onClick={() => void submitItems([draft], "replay")}>按原编号重发</button>}
     </div>;
   }

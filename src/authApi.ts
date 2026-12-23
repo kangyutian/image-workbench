@@ -3,6 +3,9 @@ export type WorkbenchModule = "image" | "video" | "cutout" | "print" | "suite" |
 export type UsageModuleFilter = "all" | "official-video";
 
 export interface WorkbenchUser {
+  accountId: string;
+  volcanoKeyVerifiedAt?: string;
+  volcanoBindingId?: string;
   username: string;
   role: WorkbenchRole;
   volcanoVideoEnabled?: boolean;
@@ -21,6 +24,8 @@ export interface UsageModelSummary {
   failureCount: number;
   resultCount: number;
   providerTokens: number;
+  unknownTokenCount?: number;
+  reviewTokens?: number;
   amountUsd: number;
   billingPendingCount: number;
   billingFailedCount: number;
@@ -38,11 +43,13 @@ export interface UsageAccountSummary {
   failureCount: number;
   resultCount: number;
   providerTokens: number;
+  unknownTokenCount?: number;
+  reviewTokens?: number;
   amountUsd: number;
   billingPendingCount: number;
   billingFailedCount: number;
   models: UsageModelSummary[];
-  timeSeries?: Array<{ key: string; label: string; taskCount: number; providerTokens: number }>;
+  timeSeries?: Array<{ key: string; label: string; taskCount: number; providerTokens: number; reviewTokens?: number; unknownTokenCount?: number }>;
 }
 
 export interface UsageSummary {
@@ -50,7 +57,7 @@ export interface UsageSummary {
   trackingStartedAt: string;
   lastSyncedAt: string | null;
   pendingSyncCount: number;
-  totals: Omit<UsageAccountSummary, "accountId" | "username" | "status" | "role" | "models" | "billingPendingCount" | "billingFailedCount">;
+  totals: Omit<UsageAccountSummary, "accountId" | "username" | "status" | "role" | "models">;
   accounts: UsageAccountSummary[];
   range?: { from: string; to: string; groupBy: "day" | "week" | "month" } | null;
   timeSeries?: Array<{ key: string; label: string; taskCount: number; imageTaskCount: number; videoTaskCount: number; successCount: number; failureCount: number; resultCount: number; amountUsd: number; providerTokens: number }>;
@@ -86,8 +93,8 @@ export async function listUsers(): Promise<WorkbenchUser[]> {
   return (await request("/admin/users")).users;
 }
 
-export async function createUser(username: string, password: string, role: WorkbenchRole): Promise<WorkbenchUser> {
-  return (await request("/admin/users", { method: "POST", body: JSON.stringify({ username, password, role }) })).user;
+export async function createUser(username: string, password: string, role: WorkbenchRole, modules: WorkbenchModule[]): Promise<WorkbenchUser> {
+  return (await request("/admin/users", { method: "POST", body: JSON.stringify({ username, password, role, modules }) })).user;
 }
 
 export async function deleteUser(username: string) {

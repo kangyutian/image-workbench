@@ -307,8 +307,8 @@ async function stageImageMedia(media: UploadedImage, module: "image" | "print"):
 
 async function waitForImageTask(id: string): Promise<GeneratedImage[]> {
   for (let attempt = 0; attempt < 450; attempt += 1) {
-    const body = await requestJson("/workbench/tasks");
-    const task = Array.isArray(body?.tasks) ? body.tasks.find((item: { id?: unknown }) => item?.id === id) as WorkbenchImageTask | undefined : undefined;
+    const body = await requestJson("/workbench/tasks/" + encodeURIComponent(id));
+    const task = body.task as WorkbenchImageTask | undefined;
     if (!task) throw new Error("图片任务不存在或已无权访问。");
     if (task.status === "done") {
       const images = task.results

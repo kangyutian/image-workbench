@@ -109,3 +109,14 @@ test("each creation tab only renders its own task module", async () => {
   assert.match(app, /task\.preset === "print-extraction"/);
   assert.match(app, /task\.preset !== "print-extraction"/);
 });
+
+test("poll only the selected module, preserve pending prompts and show genuine account information", async () => {
+  const app = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const api = await readFile(new URL("../src/lib/imageApi.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(app, /余额&nbsp;|1,250|Math.max\(1, tasks.length/);
+  assert.match(app, /availableModules.includes\(creationKind\)/);
+  assert.match(app, /document.visibilityState/);
+  assert.match(app, /flushSuiteEdits/);
+  assert.match(app, /aria-label=\{definition.label/);
+  assert.doesNotMatch(api,/const body = await requestJson\("\/workbench\/tasks"\);/);
+});
