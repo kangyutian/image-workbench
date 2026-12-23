@@ -1,7 +1,7 @@
 import { WorkbenchDatabase } from "./server/workbenchDatabase.mjs";
 import { createServer } from "node:http";
 import { open as openFile, unlink as unlinkFile } from "node:fs/promises";
-import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { extname, join, normalize, resolve } from "node:path";
 import ffmpegPath from "ffmpeg-static";
@@ -66,7 +66,8 @@ import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } f
 import { createSignedAssetUrl, verifySignedAssetToken } from "./server/assetAccess.mjs";
 import { VideoTemplateStore } from "./server/videoTemplates.mjs";
 import { VideoCanvasStore, validateCanvasClips, validateCanvasGraph } from "./server/videoCanvas.mjs";
-import { pruneVideoCanvasExports, renderVideoCanvas } from "./server/videoCanvasExport.mjs";
+import { recoverSuites, restoreExports, cleanupExports, matchingSubmission } from "./server/restartRepair.mjs";
+import { renderVideoCanvas } from "./server/videoCanvasExport.mjs";
 
 const port = Number(process.env.PORT || 5173);
 const host = String(process.env.HOST || "0.0.0.0");
@@ -105,7 +106,12 @@ const taskStore = new TaskStore({ file: tasksFile, database });
 const assetLibrary = new AssetLibrary({ file: resolve("data", "assets.json") });
 const videoTemplates = new VideoTemplateStore({ file: resolve("data", "video-templates.json") });
 const videoCanvases = new VideoCanvasStore({ file: resolve("data", "video-canvases.json") });
-const videoCanvasExportJobs = new Map();
+const canvasExportStore = new TaskStore({file: resolve("data","canvas-exports.json"), database});
+const videoCanvasExportJobs = restoreExports(videoCanvasExportsRoot, canvasExportStore, videoCanvases.items);
+setInterval(() => {
+  try { cleanupExports(videoCanvasExportsRoot, canvasExportStore, videoCanvasExportJobs); }
+  catch { console.warn("[canvas] export cleanup failed"); }
+}, 60*60*1000).unref();
 const productSuiteStore = new ProductSuiteStore({ file: productSuitesFile });
 const productSuitePromptSetStore = new ProductSuitePromptSetStore({ file: productSuitePromptSetsFile });
 const videoRemixStore = new VideoRemixStore({ file: videoRemixesFile });
@@ -126,7 +132,15 @@ const usageSynchronizer = new UsageSynchronizer({
 
 function cleanupExpiredStagedUploads() {
   try {
-    purgeExpiredStagedUploads({ store: stagedUploadStore, root: stagedImagesRoot });
+    const retained = new Set();
+    for (const task of taskStore.list()) {
+      if (!isVolcanoVideoTask(task)) continue;
+      if (["queued","running","cancel_requested"].includes(task.status) || Date.now()-Date.parse(task.updatedAt || task.createdAt) < 30*86400000) {
+        retained.add(task.id);
+        if (task.retryOf) retained.add(task.retryOf);
+      }
+    }
+    purgeExpiredStagedUploads({ store: stagedUploadStore, root: stagedImagesRoot, retained });
   } catch (error) {
     console.warn("Unable to clean expired staged uploads", error instanceof Error ? error.message : error);
   }
@@ -1186,7 +1200,11 @@ async function runSuiteImage(slot, suite, productUrl, backgroundUrl, frontImageU
 async function executeProductSuiteTask(queuedTask) {
   const suiteTask = taskStore.get(queuedTask.id);
   const suite = suiteTask ? productSuiteStore.get(suiteTask.suiteId) : null;
-  if (!suite || suite.status === "done") return;
+  if (!suiteTask || suiteTask.status !== "queued") return;
+  if (!suite || suite.status === "done") {
+    taskStore.patch(suiteTask.id, suite ? { status: "done", error: "" } : { status: "error", error: "套图已删除。" });
+    return;
+  }
   let stage = "model-analysis";
   try {
     taskStore.patch(suiteTask.id, { status: "running" });
@@ -1434,6 +1452,7 @@ function createMcpOperationsFor(owner) {
     retryProductSuiteSlot: ({ suiteId, slot, owner: suiteOwner }) => {
       const suite = mcpSuiteOrNotFound(suiteId, suiteOwner);
       if (!PRODUCT_SUITE_SLOTS.some((item) => item.slot === slot)) throw Object.assign(new Error("无效的商品套图画面。"), { statusCode: 400 });
+      if (suiteBusy(suiteId)) throw Object.assign(new Error("该套图已有任务在运行，请稍后再试。"), {statusCode:409});
       const retrySlots = slot === "model-front" ? ["model-front", "model-angle", "model-back"] : [slot];
       for (const retrySlot of retrySlots) productSuiteStore.patchItem(suiteId, retrySlot, { status: "queued", resultUrl: "", error: "" });
       if (slot === "model-front" && suite.modelReferenceImage) {
@@ -1606,7 +1625,7 @@ async function executeVolcanoVideoTask(task) {
       getTask: (id) => taskStore.get(id),
       patchTask: (id, changes) => patchTaskAndUsage(id, changes, ["done", "error"].includes(changes.status)),
       storeResult: storeVolcanoVideoResult,
-      safetyIdentifier: createHash("sha256").update(String(task.accountId || task.owner || task.id)).digest("hex"),
+      safetyIdentifier: task.submissionTag || createHash("sha256").update(String(task.accountId || task.owner || task.id)).digest("hex"),
       loadFirstFrameDataUrl: (image) => {
         if (!image?.stagedPath) return "";
         const staged = fileForStagedMedia(image, { root: stagedImagesRoot });
@@ -1747,13 +1766,14 @@ async function handleVideoRemixSourceUpload(req, res, owner) {
 
 async function handleVideoRemixProductImage(req, res, owner) {
   const id = decodeURIComponent(req.url.match(/^\/workbench\/video-remixes\/([^/]+)\/product-images/)?.[1] || "");
-  const project = videoRemixProjectOrNotFound(id, owner);
-  if (!project) return sendJson(res, 404, { message: "视频再生项目不存在。" });
   const uploadId = taskId();
+  let pendingCopy;
   let directImage = null;
   try {
     const body = await readJsonBody(req);
-    const stagedUploadId = String(body?.stagedUploadId || "");
+    const project = videoRemixProjectOrNotFound(id, owner);
+    if (!project) return sendJson(res, 404, { message: "视频再生项目不存在。" });
+    const stagedUploadId = body?.media ? "" : String(body?.stagedUploadId || "");
     const record = stagedUploadId ? stagedUploadStore.get(stagedUploadId) : null;
     if (body?.media) {
       directImage = stageImagesLocally([body.media], { taskId: uploadId, root: stagedImagesRoot, maxBytes: maxImportedImageBytes })[0];
@@ -1770,13 +1790,19 @@ async function handleVideoRemixProductImage(req, res, owner) {
     const targetPath = mediaAbsolutePath(id, stagedPath, { root: videoRemixMediaRoot });
     mkdirSync(resolve(targetPath, ".."), { recursive: true });
     const sourcePath = resolve(stagedImagesRoot, sourceImage.stagedPath);
-    copyFileSync(sourcePath, targetPath, { mode: 0o600 });
+    copyFileSync(sourcePath, targetPath);
+    pendingCopy = targetPath;
+    chmodSync(targetPath, 0o600);
     const productImage = { mediaId, fileName: sourceImage.fileName || `${mediaId}${extension}`, mimeType: sourceImage.mimeType, size: sourceImage.size, stagedPath, isPrimary: (project.productImages || []).length === 0 };
-    if (stagedUploadId) stagedUploadStore.patch(stagedUploadId, { claimedBy: id, claimedAt: new Date().toISOString(), consumedAt: new Date().toISOString() });
-    cleanupStagedMediaReferences([sourceImage]);
     const updated = videoRemixStore.patch(id, { productImages: [...(project.productImages || []), productImage] });
+    pendingCopy = null;
+    try {
+      if (stagedUploadId) stagedUploadStore.patch(stagedUploadId, { claimedBy: id, claimedAt: new Date().toISOString(), consumedAt: new Date().toISOString() });
+      cleanupStagedMediaReferences([sourceImage]);
+    } catch { console.warn("[video-remix] temporary file cleanup failed"); }
     sendJson(res, 201, { project: publicVideoRemixResult(updated), image: publicVideoRemixResult(updated).productImages.at(-1) });
   } catch (error) {
+    if (pendingCopy) { try { unlinkSync(pendingCopy); } catch {} }
     if (directImage?.stagedPath) cleanupStagedImages(uploadId, { root: stagedImagesRoot });
     console.warn("[video-remix] product image upload failed", JSON.stringify({ projectId: id, stage: "product-image-upload", error: error instanceof Error ? error.message : "unknown" }));
     sendJson(res, Number(error?.statusCode || 400), { message: error instanceof Error ? error.message : "产品图片上传失败。" });
@@ -2068,7 +2094,8 @@ function volcanoVideoClient(task) {
   return createVolcanoVideoClient({
     apiKey: volcanoKeyForTask(task),
     ...(cme ? { baseUrl: CME_VIDEO_API_BASE_URL, fetchImpl: cmeVideoFetch } : {}),
-    timeoutMs: Number((cme ? process.env.CME_SEEDANCE_REQUEST_TIMEOUT_MS : process.env.ARK_VIDEO_REQUEST_TIMEOUT_MS) || 120_000),
+    onTiming: timing => console.info("[volcano-video] upstream", JSON.stringify({ taskId:task.id, ...timing })),
+    timeoutMs: Number((cme ? process.env.CME_SEEDANCE_REQUEST_TIMEOUT_MS : process.env.ARK_VIDEO_REQUEST_TIMEOUT_MS) || 240_000),
   });
 }
 
@@ -2152,6 +2179,7 @@ function enqueueVolcanoVideoTask(owner, normalized, idempotencyKey, fingerprint,
   const task = createTaskAndUsage({
     id, owner: ownerInfo, kind: "video", expectedPredictionCount: 1, status: "queued",
     input, results: [], error: "", predictionId: null, predictionIds: [], retryOf, volcanoCredential,
+    submissionTag: randomBytes(32).toString("hex"),
   });
   taskScheduler.enqueue(task);
   return { task, created: true };
@@ -2214,6 +2242,27 @@ function publicVideoTask(task, owner) {
     catch (error) { result.resumeAvailable = false; result.retryable = false; result.warning = error.message; }
   }
   return result;
+}
+
+async function reconcileVideoSubmission(res, owner, id) {
+  const task = taskStore.get(id);
+  if (!isVolcanoVideoTask(task) || task.accountId !== owner.accountId) return sendJson(res,404,{message:"未找到任务。"});
+  if (!task.submissionUncertain || task.providerTaskId) return sendJson(res,409,{message:"任务已有处理结果，请刷新。"});
+  const manual = "无法唯一匹配上游记录。请管理员按提交时间和任务编号核对账单，系统不会再次提交。";
+  if (!task.submissionTag) return sendJson(res,409,{message:manual});
+  try {
+    const {items} = await volcanoVideoClient(task).recentTasks();
+    const current = taskStore.get(id);
+    if (!current?.submissionUncertain || current.providerTaskId) return sendJson(res,409,{message:"任务状态已更新，请刷新。"});
+    volcanoKeyForTask(current);
+    const providerTaskId = matchingSubmission(current, items, taskStore.list());
+    if (!providerTaskId) return sendJson(res,409,{message:manual});
+    const recovered = patchTaskAndUsage(id, {providerTaskId, status:"queued",submissionUncertain:false,error:"",warning:"",resumeAvailable:true});
+    taskScheduler.enqueue(recovered);
+    sendJson(res,200,{task:publicVideoTask(recovered,owner),message:"找到对应任务，正在恢复结果。"});
+  } catch {
+    sendJson(res,503,{message:"原渠道暂时无法核对，请联系管理员。未重新提交。"});
+  }
 }
 
 function handleVolcanoVideoTaskList(res, owner) {
@@ -2419,7 +2468,7 @@ function validateCanvasClipReferences(clips, actor) {
 }
 
 function publicCanvasExport(job) {
-  return { id: job.id, canvasId: job.canvasId, status: job.status, createdAt: job.createdAt, updatedAt: job.updatedAt, ...(job.url ? { url: job.url } : {}), ...(job.error ? { error: job.error } : {}) };
+  return { expiresAt: job.expiresAt, id: job.id, canvasId: job.canvasId, status: job.status, createdAt: job.createdAt, updatedAt: job.updatedAt, ...(job.url ? { url: job.url } : {}), ...(job.error ? { error: job.error } : {}) };
 }
 
 function handleCanvasExportMedia(req, res, path) {
@@ -2446,6 +2495,7 @@ function handleCanvasExportCreate(res, canvasId, actor) {
   catch (error) { return sendJson(res, 400, { message: error instanceof Error ? error.message : "时间线片段无效。" }); }
   if (!clips.length) return sendJson(res, 400, { message: "请先将已完成的视频片段加入时间线。" });
   const job = { id: randomBytes(16).toString("hex"), canvasId, accountId: actor.accountId, status: "queued", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), url: "", error: "" };
+  canvasExportStore.create(job);
   videoCanvasExportJobs.set(job.id, job);
   sendJson(res, 202, { export: publicCanvasExport(job) });
   void (async () => {
@@ -2455,7 +2505,7 @@ function handleCanvasExportCreate(res, canvasId, actor) {
     job.status = "running"; job.updatedAt = new Date().toISOString();
     try {
       mkdirSync(videoCanvasExportsRoot, { recursive: true, mode: 0o700 });
-      pruneVideoCanvasExports(videoCanvasExportsRoot);
+      canvasExportStore.patch(job.id,job);
       await renderVideoCanvas({
         clips: clips.map((clip) => ({ ...clip, path: join(volcanoVideoResultsRoot, `${clip.taskId}.mp4`) })),
         outputPath: temporaryPath,
@@ -2466,6 +2516,7 @@ function handleCanvasExportCreate(res, canvasId, actor) {
       });
       renameSync(temporaryPath, finalPath);
       job.status = "done";
+      job.expiresAt = new Date(Date.now()+30*86400000).toISOString();
       job.url = `/workbench/volcano-video/canvases/${canvasId}/exports/${job.id}/media`;
       job.updatedAt = new Date().toISOString();
     } catch (error) {
@@ -2473,6 +2524,8 @@ function handleCanvasExportCreate(res, canvasId, actor) {
       job.status = "error";
       job.error = error instanceof Error ? error.message : "视频合成失败，请稍后重试。";
       job.updatedAt = new Date().toISOString();
+    } finally {
+      try { canvasExportStore.patch(job.id,job); } catch { console.error("[canvas] unable to persist export status", job.id); }
     }
   })();
 }
@@ -2483,7 +2536,6 @@ async function handleVideoTemplateCreate(req, res, actor) {
     const body = await readJsonBody(req);
     const task = taskStore.get(String(body?.taskId || ""));
     if (!isVolcanoVideoTask(task) || !ownsTask(task, actor) || task.status !== "done") throw new Error("只能将自己的已完成视频保存为样片。");
-    const images = [...(task.input?.firstFrameImage ? [task.input.firstFrameImage] : []), ...(task.input?.referenceImages || [])];
     const references = [];
     const copiedBySourceId = new Map();
     mkdirSync(assetFilesRoot, { recursive: true, mode: 0o700 });
@@ -2497,7 +2549,7 @@ async function handleVideoTemplateCreate(req, res, actor) {
       references.push({ type: "image", ...(role ? { role } : {}), assetId: record.id, fileName: media.fileName });
     };
     if (task.input?.firstFrameImage) saveStagedImage(task.input.firstFrameImage, "first_frame");
-    for (const image of task.input?.referenceImages || []) saveStagedImage(image, "reference_image");
+    for (const image of task.input?.referenceImages || []) saveStagedImage(image);
     for (const reference of task.input?.references || []) {
       if (!reference.assetId) { references.push(reference); continue; }
       let copied = copiedBySourceId.get(reference.assetId);
@@ -2911,6 +2963,10 @@ async function handleProductSuitePatch(req, res, owner) {
   }
 }
 
+function suiteBusy(id) {
+  return taskStore.list().some(t => t.suiteId === id && t.kind === "suite" && ["queued","running"].includes(t.status));
+}
+
 function handleProductSuiteRetry(req, res, owner) {
   const match = req.url.match(/^\/workbench\/product-suites\/([^/]+)\/retry\/([^/?]+)/);
   const id = decodeURIComponent(match?.[1] || "");
@@ -2918,6 +2974,7 @@ function handleProductSuiteRetry(req, res, owner) {
   const suite = productSuiteStore.get(id);
   if (!suite || !suiteOwnerMatches(suite, owner)) return sendJson(res, 404, { message: "商品套图任务不存在。" });
   if (!PRODUCT_SUITE_SLOTS.some((item) => item.slot === slot)) return sendJson(res, 400, { message: "无效的商品套图画面。" });
+  if (suiteBusy(id)) return sendJson(res, 409, { message: "该套图已有任务在运行，请稍后再试。" });
   const retrySlots = slot === "model-front" ? ["model-front", "model-angle", "model-back"] : [slot];
   for (const retrySlot of retrySlots) productSuiteStore.patchItem(id, retrySlot, { status: "queued", resultUrl: "", error: "" });
   if (slot === "model-front" && suite.modelReferenceImage) {
@@ -3044,6 +3101,7 @@ function serveStatic(req, res) {
   }
 
   if (!existsSync(filePath)) {
+    if (extname(requested) || requested.startsWith("/assets/")) return sendText(res, 404, "Not found");
     filePath = join(root, "index.html");
   }
 
@@ -3055,6 +3113,7 @@ function serveStatic(req, res) {
   const ext = extname(filePath).toLowerCase();
   res.writeHead(200, {
     "content-type": mimeTypes[ext] || "application/octet-stream",
+    "cache-control": ext === ".html" ? "no-cache" : "public, max-age=3600",
   });
   createReadStream(filePath).pipe(res);
 }
@@ -3242,7 +3301,12 @@ const httpServer = createServer((req, res) => {
     const exportId = pathname.match(/\/exports\/([a-f0-9]{32})(?:\/media)?$/)?.[1];
     if (req.method === "POST" && !exportId) { handleCanvasExportCreate(res, canvasId, user); return; }
     const canvas = videoCanvases.get(canvasId, user);
+    if (!exportId && canvas && req.method === "GET") {
+      const jobs = [...videoCanvasExportJobs.values()].filter(job=>job.canvasId===canvasId && job.accountId===user.accountId);
+      return sendJson(res,200,{exports:jobs.sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).map(publicCanvasExport)});
+    }
     const job = exportId && videoCanvasExportJobs.get(exportId);
+    if (job?.expiresAt && Date.parse(job.expiresAt)<=Date.now()) return sendJson(res,404,{message:"导出已过期。"});
     if (!canvas || !job || job.canvasId !== canvasId || job.accountId !== user.accountId) { sendJson(res, 404, { message: "导出任务不存在。" }); return; }
     if (pathname.endsWith("/media") && req.method === "GET") {
       if (job.status !== "done") { sendJson(res, 409, { message: "视频还未导出完成。" }); return; }
@@ -3279,7 +3343,7 @@ const httpServer = createServer((req, res) => {
       try {
         videoCanvases.remove(id, user);
         if (existsSync(videoCanvasExportsRoot)) for (const name of readdirSync(videoCanvasExportsRoot)) if (name.startsWith(`${id}-`) && /^[a-f0-9]{32}-[a-f0-9]{32}(?:\.tmp)?\.mp4$/.test(name)) unlinkSync(join(videoCanvasExportsRoot, name));
-        for (const [jobId, job] of videoCanvasExportJobs) if (job.canvasId === id && job.accountId === user.accountId) videoCanvasExportJobs.delete(jobId);
+        for (const [jobId, job] of videoCanvasExportJobs) if (job.canvasId === id && job.accountId === user.accountId) { canvasExportStore.remove(jobId); videoCanvasExportJobs.delete(jobId); }
         sendJson(res, 200, { ok: true });
       } catch (error) { sendJson(res, 400, { message: error instanceof Error ? error.message : "删除画布失败。" }); }
       return;
@@ -3298,6 +3362,13 @@ const httpServer = createServer((req, res) => {
     if (req.method === "PATCH") { void handleVideoTemplateUpdate(req, res, id, user); return; }
     if (req.method === "DELETE") { try { videoTemplates.remove(id, user); sendJson(res, 200, { ok: true }); } catch (error) { sendJson(res, 400, { message: error instanceof Error ? error.message : "删除样片失败。" }); } return; }
     sendJson(res, 405, { message: "不支持的操作。" }); return;
+  }
+
+  const reconcile = req.url?.match(/^\/workbench\/volcano-video\/tasks\/([A-Za-z0-9_-]+)\/reconcile$/);
+  if (reconcile && req.method === "POST") {
+    const owner = requireVolcanoVideoUser(req,res);
+    if (owner) void reconcileVideoSubmission(res,owner,reconcile[1]);
+    return;
   }
 
   const lookup = req.url?.match(/^\/workbench\/volcano-video\/submissions\/([A-Za-z0-9_-]{16,80})$/);
@@ -3564,6 +3635,12 @@ httpServer.on("clientError", (error, socket) => {
   socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
 });
 
+for (const project of videoRemixStore.list()) {
+  if (project.status !== "analyzing") continue;
+  const error = "视频分析因服务重启中断，请重新分析。";
+  videoRemixStore.patch(project.id, { status: "error", error, analysisError: error });
+}
+
 httpServer.listen(port, host, () => {
   console.log(`AI image workbench listening on http://${host}:${port}`);
 });
@@ -3581,9 +3658,6 @@ for (const task of taskStore.list().filter((item) => !item.suiteId)) {
   if (action === "cancel") patchTaskAndUsage(task.id, { status: "cancelled", cancelledAt: new Date().toISOString() }, true);
 }
 
-for (const task of taskStore.list().filter((item) => item.kind === "suite" && (item.status === "queued" || item.status === "running"))) {
-  const recovered = task.status === "running" ? taskStore.patch(task.id, { status: "queued", error: "" }) : task;
-  if (recovered) taskScheduler.enqueue(recovered);
-}
+recoverSuites(taskStore, productSuiteStore, task => taskScheduler.enqueue(task));
 
 if (usageLedger.pendingCount() > 0) usageSynchronizer.enqueue();

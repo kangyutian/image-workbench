@@ -108,7 +108,7 @@ function normalizeAnalysis(parsed, durationSeconds) {
   };
 }
 
-export async function analyzeVideoFrames({ frames = [], durationSeconds, aspectRatio, apiKey = process.env.WAVESPEED_VIDEO_REMIX_API_KEY || process.env.OPENAI_API_KEY, model = DEFAULT_MODEL, fetchImpl = fetch } = {}) {
+export async function analyzeVideoFrames({ frames = [], durationSeconds, aspectRatio, apiKey = process.env.WAVESPEED_VIDEO_REMIX_API_KEY || process.env.OPENAI_API_KEY, model = DEFAULT_MODEL, timeoutMs = 120000, fetchImpl = fetch } = {}) {
   if (!apiKey) throw new Error("服务器未配置视频分析 API Key，请设置 WAVESPEED_VIDEO_REMIX_API_KEY。");
   if (!Array.isArray(frames) || frames.length === 0) throw new Error("没有可供 GPT 分析的关键帧。");
   const useWaveSpeed = /^wsk_live_/i.test(String(apiKey));
@@ -143,8 +143,9 @@ export async function analyzeVideoFrames({ frames = [], durationSeconds, aspectR
   const endpoint = useWaveSpeed ? `${WAVESPEED_LLM_BASE_URL.replace(/\/$/, "")}/chat/completions` : OPENAI_RESPONSES_URL;
   let response;
   try {
-    response = await fetchImpl(endpoint, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` }, body: JSON.stringify(body) });
-  } catch {
+    response = await fetchImpl(endpoint, { signal: AbortSignal.timeout(timeoutMs), method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` }, body: JSON.stringify(body) });
+  } catch (error) {
+    if (["AbortError", "TimeoutError"].includes(error?.name)) throw new Error("视频分析超时，请重新分析。");
     throw new Error(`${useWaveSpeed ? "WaveSpeedAI" : "OpenAI"} 分析服务连接失败，请稍后重试。`);
   }
   const payload = await response.json().catch(() => ({}));

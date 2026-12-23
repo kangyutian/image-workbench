@@ -20,7 +20,7 @@ export const CME_VIDEO_MODELS = Object.freeze(Object.fromEntries(Object.entries(
 
 const cmeAgent = new Agent({ keepAlive: true, maxSockets: 8 });
 
-export function cmeVideoFetch(url, { method, headers, body, signal }) {
+export function cmeVideoFetch(url, { method, headers, body, signal, timings }) {
   // The MoMA gateway resolves to both families, but this server reaches it over IPv4.
   // Allow the normal HTTPS connection timeout instead of the short family-probing timeout.
   const requestHeaders = body === undefined ? headers : { ...headers, "Content-Length": Buffer.byteLength(body) };
@@ -36,6 +36,14 @@ export function cmeVideoFetch(url, { method, headers, body, signal }) {
         },
       });
     });
+    if (timings) {
+      request.on("socket", socket => {
+        if (socket.connecting) socket.once("secureConnect", () => { timings.connectedMs = Date.now()-timings.start; });
+        else timings.connectedMs = 0;
+      });
+      request.once("finish", () => { timings.uploadedMs = Date.now()-timings.start; });
+      request.once("response", () => { timings.headersMs = Date.now()-timings.start; });
+    }
     request.once("error", reject);
     request.end(body);
   });
@@ -212,7 +220,7 @@ export function createVolcanoVideoClient({
   apiKey,
   baseUrl = VOLCANO_VIDEO_API_BASE_URL,
   fetchImpl = globalThis.fetch,
-  timeoutMs = 30_000,
+  timeoutMs = 30_000, onTiming,
 } = {}) {
   const key = String(apiKey || "").trim();
   if (!key) throw new Error("火山方舟 API Key 未配置。");
@@ -227,13 +235,27 @@ export function createVolcanoVideoClient({
   }
 
   async function request(path, { method = "GET", body } = {}) {
-    const response = await fetchImpl(`${base}${TASKS_PATH}${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const payload = await response.json().catch(() => ({}));
+    const encoded = body === undefined ? undefined : JSON.stringify(body);
+    const timings = { start: Date.now() };
+    let response, payload;
+    try {
+      response = await fetchImpl(base + TASKS_PATH + path, {
+        method, headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+        ...(encoded === undefined ? {} : { body: encoded }),
+        signal: AbortSignal.timeout(timeoutMs), redirect: "error", timings,
+      });
+      payload = await response.json().catch(() => ({}));
+    } catch (error) {
+      if (["AbortError","TimeoutError"].includes(error.name)) throw new Error("视频渠道请求超时（" + Math.round(timeoutMs/1000) + " 秒），请先核对上游任务记录。");
+      throw error;
+    } finally {
+      if (method === "POST") {
+        const { start, connectedMs, uploadedMs, headersMs } = timings;
+        onTiming?.({ bytes: Buffer.byteLength(encoded || ""), totalMs: Date.now()-start, status: response?.status || 0,
+          connectedMs, uploadMs: uploadedMs == null ? undefined : uploadedMs-(connectedMs || 0),
+          waitMs: uploadedMs == null ? undefined : (headersMs ?? Date.now()-start)-uploadedMs });
+      }
+    }
     if (typeof payload?.message === "string") payload.message = redactKey(payload.message);
     if (typeof payload?.error?.message === "string") payload.error.message = redactKey(payload.error.message);
     if (typeof payload?.error?.code === "string") payload.error.code = redactKey(payload.error.code);
@@ -247,6 +269,7 @@ export function createVolcanoVideoClient({
   }
 
   return Object.freeze({
+    recentTasks: () => request("?page_size=100"),
     createTask: (body) => request("", { method: "POST", body }),
     getTask: (id) => request(`/${encodeURIComponent(String(id))}`),
     deleteTask: (id) => request(`/${encodeURIComponent(String(id))}`, { method: "DELETE" }),

@@ -164,12 +164,14 @@ export function purgeExpiredStagedUploads({
   root,
   now = new Date(),
   unclaimedTtlMs = 24 * 60 * 60 * 1000,
+  retained = new Set(),
   claimedTtlMs = 7 * 24 * 60 * 60 * 1000,
 }) {
   const removed = [];
   const nowMs = now.getTime();
   for (const record of store.list()) {
-    const createdAtMs = Date.parse(record.createdAt || "");
+    if (record.claimedBy && retained.has(record.claimedBy)) continue;
+    const createdAtMs = Date.parse(record.claimedAt || record.createdAt || "");
     const ageMs = Number.isFinite(createdAtMs) ? nowMs - createdAtMs : 0;
     const ttlMs = record.claimedBy ? claimedTtlMs : unclaimedTtlMs;
     if (!record.consumedAt && ageMs <= ttlMs) continue;
@@ -182,7 +184,7 @@ export function purgeExpiredStagedUploads({
 
 export function publicTask(task) {
   const clone = JSON.parse(JSON.stringify(task));
-    for (const key of ["owner", "accountId", "predictionId", "predictionIds", "predictionSettlements", "billingRecords", "amountUsd", "billingSync", "expectedPredictionCount", "providerTaskId", "providerResponse", "providerVideoUrl", "submissionStartedAt", "volcanoCredential"]) delete clone[key];
+    for (const key of ["owner", "accountId", "predictionId", "predictionIds", "predictionSettlements", "billingRecords", "amountUsd", "billingSync", "expectedPredictionCount", "providerTaskId", "providerResponse", "providerVideoUrl", "submissionStartedAt", "submissionTag", "volcanoCredential"]) delete clone[key];
   if (clone.input && typeof clone.input === "object") {
     delete clone.input.idempotencyKey;
     delete clone.input.requestFingerprint;

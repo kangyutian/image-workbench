@@ -1,0 +1,84 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { TaskScheduler } from "./taskScheduler.mjs";
+
+test("round robin includes suites even during a stream of images and videos", () => {
+  const queue = new TaskScheduler({run:async()=>{}});
+  for(const kind of ["image","video","image","video","suite"]) queue.enqueue({kind});
+  assert.deepEqual([queue.next().kind,queue.next().kind,queue.next().kind],["image","video","suite"]);
+});
+
+test("real HTTP project uploads, restart recovery, missing assets, default permissions and unbound accounts", {timeout:30000}, async t=>{
+  const root=mkdtempSync(join(tmpdir(),"workbench-http-"));
+  const socket=createServer().listen(0,"127.0.0.1");
+  await once(socket,"listening");
+  const port=socket.address().port;
+  await new Promise(resolve=>socket.close(resolve));
+  const password=randomUUID();
+  mkdirSync(join(root,"dist"));
+  writeFileSync(join(root,"dist/index.html"),"<html>fixture</html>");
+  let child, cookie="";
+  const stop=async()=>{
+    if (child && child.exitCode===null && !child.signalCode) { child.kill(); await once(child,"exit"); }
+  };
+  t.after(async()=>{ await stop(); rmSync(root,{recursive:true,force:true}); });
+  async function start(){
+    child=spawn(process.execPath,[fileURLToPath(new URL("../server.mjs", import.meta.url))], {
+      cwd:root,windowsHide:true,env:{
+        PATH:process.env.PATH,SystemRoot:process.env.SystemRoot,TEMP:tmpdir(),
+        PORT:String(port),HOST:"127.0.0.1",WORKBENCH_STORAGE:"sqlite",WORKBENCH_ADMIN_USERNAME:"testadmin",
+        WORKBENCH_ADMIN_PASSWORD:password,WORKBENCH_SESSION_SECRET:password,CME_SEEDANCE_API_KEY:randomUUID(),ARK_API_KEY:randomUUID(),
+      }
+    });
+    let errors="";
+    child.stderr.on("data",chunk=>errors+=chunk);
+    await new Promise((resolve,reject)=>{
+      child.once("exit",()=>reject(new Error(errors)));
+      child.stdout.on("data",chunk=>{if(String(chunk).includes("listening on"))resolve()});
+    });
+  }
+  async function request(path,body,method=body?"POST":"GET") {
+    const r=await fetch("http://127.0.0.1:"+port+path,{method,headers:{cookie,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
+    if (r.headers.get("set-cookie")) cookie=r.headers.get("set-cookie").split(";")[0];
+    return {status:r.status, ...await r.json().catch(()=>({}))};
+  }
+  await start();
+  const login=await request("/auth/login",{username:"testadmin",password});
+  assert.equal(login.status,200);
+  const base="/workbench/video-remixes";
+  const {project}=await request(base,{aspectRatio:"9:16"});
+  const dataUrl="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const upload=()=>request(base+"/"+project.id+"/product-images",{media:{fileName:"product.png",mimeType:"image/png",dataUrl}});
+  const result=await upload();
+  assert.equal(result.status,201,result.message);
+  const batch=await Promise.all(Array.from({length:5},upload));
+  assert.equal(batch.filter(r=>r.status===201).length,4);
+  assert.equal((await request(base+"/"+project.id)).project.productImages.length,5);
+  assert.equal((await request("/assets/no-such-script.js")).status,404);
+  assert.equal((await request("/workbench/volcano-video/capabilities")).capabilities.configured,false);
+  assert.equal((await request("/workbench/volcano-video/submissions/abcdefghijklmnop")).status,404);
+  const created=await request("/admin/users",{username:"testuser",password});
+  assert.deepEqual(created.user.modules,[]);
+  assert.equal((await request("/admin/users",{username:"second",password,modules:["invalid"]})).status,400);
+  await stop();
+  const file=join(root,"data/video-remixes.json");
+  const saved=JSON.parse(readFileSync(file));
+  saved.projects[0].status="analyzing";
+  writeFileSync(file,JSON.stringify(saved));
+  await start();
+  const resumed=(await request(base+"/"+project.id)).project;
+  assert.equal(resumed.status,"error");
+  assert.match(resumed.analysisError,/中断/);
+  assert.equal(resumed.productImages.length,5);
+  await request("/auth/login",{username:"testuser",password});
+  assert.equal((await request("/workbench/volcano-video/capabilities")).status,403);
+  assert.equal((await request("/admin/users")).status,403);
+});

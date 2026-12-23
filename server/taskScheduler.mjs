@@ -15,7 +15,7 @@ export class TaskScheduler {
     this.run = run;
     this.queues = { image: [], video: [], suite: [] };
     this.active = 0;
-    this.lastKind = "video";
+    this.lastKind = "suite";
     this.drainScheduled = false;
   }
 
@@ -35,7 +35,9 @@ export class TaskScheduler {
   }
 
   next() {
-    const order = this.lastKind === "image" ? ["video", "suite", "image"] : ["image", "video", "suite"];
+    const kinds = Object.keys(this.queues);
+    const start = kinds.indexOf(this.lastKind) + 1;
+    const order = [...kinds.slice(start), ...kinds.slice(0, start)];
     let task = null;
     for (const kind of order) {
       task = this.queues[kind].shift();
