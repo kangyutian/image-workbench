@@ -19,7 +19,7 @@ before(async () => {
       import { VolcanoVideoWorkspace } from "./src/VolcanoVideoWorkspace";
       const root = createRoot(document.querySelector("main"));
       window.show = scope => root.render(<React.StrictMode>
-        {scope && <VolcanoVideoWorkspace draftScope={scope} adminUsage={<div>测试用量</div>}
+        {scope && <VolcanoVideoWorkspace draftScope={scope} username="tester" adminUsage={<div>测试用量</div>}
           onManageKeys={() => document.title = "manage"} />}
       </React.StrictMode>);
       window.show("account-A");
@@ -58,7 +58,10 @@ async function setup(t, options = {}) {
     if (path.endsWith("/templates")) return reply({ templates: [] });
     if (path.endsWith("/references")) return reply({ assets });
     if (path.endsWith("/canvases")) return reply({ canvases: [] });
-    if (path.endsWith("/tasks") && req.method() === "GET") return reply({ tasks: options.tasks || [] });
+    if (path.endsWith("/tasks") && req.method() === "GET") {
+      options.historyAccounts?.push(req.headers()["x-workbench-account"]);
+      return reply({ tasks: options.tasks || [] });
+    }
     if (path.endsWith("/reconcile") || path.endsWith("/retry")) {
       actions.push([req.method(), path]);
       if (options.conflict) return reply({ message: "暂无法确认，请稍后核对" }, 409);
@@ -90,6 +93,19 @@ async function setup(t, options = {}) {
   const expectPrompt = value => page.waitForFunction(expected => document.querySelector("textarea")?.value === expected, value);
   return { page, posts, lookups, stages, actions, prompt, button, upload, expectPrompt };
 }
+
+browserTest("both history and canvas pin task reads to the displayed account", async t=>{
+  const historyAccounts=[];
+  const {page,button}=await setup(t,{historyAccounts});
+  await page.getByText("还没有官方视频任务").waitFor();
+  await page.getByText("tester",{exact:true}).waitFor();
+  for (const target of [page.getByTitle("刷新任务",{exact:true}),button("视频画布")]) {
+    const previous = historyAccounts.length;
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith("/tasks")),target.click()]);
+    assert.ok(historyAccounts.length>previous);
+  }
+  assert.ok(historyAccounts.every(id=>id==="account-A"));
+});
 
 browserTest("local blobs and editor settings survive reload and stay separate across account and module changes", async t => {
   const { page, prompt, button, upload, expectPrompt } = await setup(t);

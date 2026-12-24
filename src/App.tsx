@@ -1449,7 +1449,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
             <div className="status-strip"><span>{moduleTasks.length} 个任务</span><span>{resultCount} 个结果</span><span>运行中 {moduleTasks.filter(isPending).length}</span></div>
           </header>}
 
-      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace draftScope={user.accountId} onShowCosts={onShowCosts} onManageKeys={onManageKeys} adminUsage={volcanoUsage} /> : creationKind === "image" ? <section className="image-batch-desk">
+      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace username={user.username} draftScope={user.accountId} onShowCosts={onShowCosts} onManageKeys={onManageKeys} adminUsage={volcanoUsage} /> : creationKind === "image" ? <section className="image-batch-desk">
         <div className="batch-heading">
           <div>
             <p className="eyebrow">Batch</p>

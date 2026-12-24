@@ -94,13 +94,13 @@ function canRetryOrResume(task: VolcanoVideoTask) {
     || (!task.submissionUncertain && !task.missingReferences && task.retryable !== false));
 }
 
-type WorkspaceProps = { draftScope: string; onShowCosts?:()=>void; adminUsage?: ReactNode; onManageKeys?: () => void };
+type WorkspaceProps = { draftScope: string; username:string; onShowCosts?:()=>void; adminUsage?: ReactNode; onManageKeys?: () => void };
 
 export function VolcanoVideoWorkspace(props: WorkspaceProps) {
   return <AccountWorkspace key={props.draftScope} {...props} />;
 }
 
-function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }: WorkspaceProps) {
+function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onShowCosts }: WorkspaceProps) {
   const [capabilities, setCapabilities] = useState<VolcanoVideoCapabilities | null>(null);
   const [tasks, setTasks] = useState<VolcanoVideoTask[]>([]);
   const { state, update, storageError, retryStorage, active } = useVideoDraftStorage(draftScope);
@@ -195,9 +195,10 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
     setMention(null);
     requestAnimationFrame(() => {
       const el = promptRef.current;
+      if (!el || el.value !== text) return;
       const cursor = selection.start + label.length;
-      el?.focus();
-      el?.setSelectionRange(cursor, cursor);
+      el.focus();
+      el.setSelectionRange(cursor, cursor);
     });
   }
 
@@ -240,7 +241,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
   }
 
   async function refreshTasks() {
-    const next = await loadVolcanoVideoTasks();
+    const next = await loadVolcanoVideoTasks(draftScope);
     setTasks(next);
     setHasLoadedTasks(true);
   }
@@ -255,7 +256,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
 
   useEffect(() => {
     let live = true;
-    void Promise.all([loadVolcanoVideoCapabilities(), loadVolcanoVideoTasks()])
+    void Promise.all([loadVolcanoVideoCapabilities(), loadVolcanoVideoTasks(draftScope)])
       .then(([nextCapabilities, nextTasks]) => {
         if (!live) return;
         setCapabilities(nextCapabilities);
@@ -267,7 +268,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
       })
       .finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, []);
+  }, [draftScope]);
 
   useEffect(() => { void listVideoTemplates().then(setTemplates).catch(() => undefined); }, []);
 
@@ -308,10 +309,10 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
   useEffect(() => {
     if (!activeTasks) return;
     const timer = window.setInterval(() => {
-      void loadVolcanoVideoTasks().then(setTasks).catch(() => undefined);
+      void loadVolcanoVideoTasks(draftScope).then(setTasks).catch(() => undefined);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [activeTasks]);
+  }, [activeTasks,draftScope]);
 
   function validationError(draft: VideoDraft) {
     const limits = capabilities?.models.find(item => item.id === draft.model);
@@ -514,7 +515,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
       {onManageKeys && <button type="button" onClick={onManageKeys}>管理密钥</button>}
       {adminUsage && <button type="button" aria-pressed={view === "usage"} onClick={() => setView("usage")}>账号用量</button>}
     </nav>
-    {canvasOpened && <div hidden={view !== "canvas"}><VideoCanvasWorkspace onUseAssets={useCanvasAssets} /></div>}
+    {canvasOpened && <div hidden={view !== "canvas"}><VideoCanvasWorkspace accountId={draftScope} onUseAssets={useCanvasAssets} /></div>}
     {view === "usage" && adminUsage}
 
     <div className="volcano-video-create" hidden={view !== "create"}>
@@ -634,7 +635,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
 
     <section className="volcano-video-history" aria-label="官方视频任务">
       <header>
-        <div><h2>任务记录</h2><span>{tasks.length} 个任务{activeTasks ? ` · ${activeTaskCount} 个待完成` : ""} · 视频保留 30 天</span></div>
+        <div><h2>我的任务</h2><span>当前账号 <strong>{username}</strong> · {tasks.length} 个任务{activeTasks ? ` · ${activeTaskCount} 个待完成` : ""} · 视频保留 30 天</span></div>
         <div className="volcano-history-controls">
           <select aria-label="筛选任务状态" value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value as typeof historyFilter)}>
             <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="error">失败或待恢复</option>

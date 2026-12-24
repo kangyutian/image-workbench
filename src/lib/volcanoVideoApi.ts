@@ -78,8 +78,10 @@ function scopeHeaders(account?: string): Record<string,string> {
   return account ? { "X-Workbench-Account": account } : {};
 }
 
+import { accountFetch } from "./accountFetch";
+
 async function request(path: string, init?: RequestInit) {
-  const response = await fetch(path, {
+  const response = await accountFetch(path, {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   });
@@ -92,8 +94,8 @@ export async function loadVolcanoVideoCapabilities(): Promise<VolcanoVideoCapabi
   return (await request("/workbench/volcano-video/capabilities")).capabilities;
 }
 
-export async function loadVolcanoVideoTasks(): Promise<VolcanoVideoTask[]> {
-  const body = await request("/workbench/volcano-video/tasks");
+export async function loadVolcanoVideoTasks(account: string): Promise<VolcanoVideoTask[]> {
+  const body = await request("/workbench/volcano-video/tasks", {headers:scopeHeaders(account)});
   return Array.isArray(body.tasks) ? body.tasks : [];
 }
 

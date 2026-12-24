@@ -51,7 +51,10 @@ test("team cost access and administrator role do not share Seedance task lists, 
     assert.equal(login.status,200);
     const cookie=login.headers.get("set-cookie").split(";")[0];
     const read=(path,headers={})=>fetch(base+path,{headers:{cookie,...headers}});
-    const list=await (await read(endpoint)).json();
+    const response=await read(endpoint,{"X-Workbench-Account":user.accountId});
+    assert.match(response.headers.get("cache-control")||"",/private, no-store/);
+    assert.match((await read("/auth/me")).headers.get("cache-control")||"",/no-store/);
+    const list=await response.json();
     assert.deepEqual(list.tasks.map(t=>t.id),[tasks[i].id]);
     for (const [j,task] of tasks.entries()) {
       const detail=await read(endpoint+"/"+task.id);

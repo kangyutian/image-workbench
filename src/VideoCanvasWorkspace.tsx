@@ -136,7 +136,7 @@ function CanvasExports({ canvasId, disabled, summary }: { canvasId: string; disa
   </>;
 }
 
-export function VideoCanvasWorkspace({ onUseAssets }: { onUseAssets: (assets: LibraryAsset[], task: VolcanoVideoTask) => Promise<void> }) {
+export function VideoCanvasWorkspace({ accountId, onUseAssets }: { accountId:string; onUseAssets: (assets: LibraryAsset[], task: VolcanoVideoTask) => Promise<void> }) {
   const [canvases, setCanvases] = useState<Canvas[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [drafts, setDrafts] = useState<Record<string, Canvas>>({});
@@ -177,11 +177,11 @@ export function VideoCanvasWorkspace({ onUseAssets }: { onUseAssets: (assets: Li
     void listVideoReferences().then(items => { if (!cancelled) setAssets(items); }).catch(() => {
       if (!cancelled) setError("素材列表加载失败，请稍后刷新。");
     });
-    void loadVolcanoVideoTasks().then(items => { if (!cancelled) setTasks(items); }).catch(() => {
+    void loadVolcanoVideoTasks(accountId).then(items => { if (!cancelled) setTasks(items); }).catch(() => {
       if (!cancelled) setError("视频任务加载失败，请稍后刷新。");
     });
     return () => { cancelled = true; };
-  }, []);
+  }, [accountId]);
 
   useEffect(() => {
     if (!hasDrafts) return;

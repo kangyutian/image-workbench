@@ -81,8 +81,11 @@ async function request(path: string, init?: RequestInit) {
   return body;
 }
 
-export async function getCurrentUser(): Promise<WorkbenchUser> {
-  return (await request("/auth/me")).user;
+export async function getCurrentUser(): Promise<WorkbenchUser | null> {
+  const response = await fetch("/auth/me", {cache:"no-store"});
+  if (response.status===401) return null;
+  if (!response.ok) throw new Error("暂时无法核对登录状态。");
+  return (await response.json()).user;
 }
 
 export async function signIn(username: string, password: string): Promise<WorkbenchUser> {

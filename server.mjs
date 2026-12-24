@@ -3207,6 +3207,10 @@ function serveStatic(req, res) {
 }
 
 const httpServer = createServer((req, res) => {
+  if (/^\/(?:auth\/|workbench\/volcano-video\/)/.test(req.url || "")) {
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Vary", "Cookie, X-Workbench-Account");
+  }
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "access-control-allow-origin": "*",

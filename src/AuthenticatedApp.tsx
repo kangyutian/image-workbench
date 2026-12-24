@@ -1,6 +1,7 @@
 import { VolcanoAccountKeyAction } from "./VolcanoAccountKeyAction";
 import "./volcanoAccountKey.css";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { bindAccount, notifySessionChange, sessionChangedKey, sessionInvalidEvent } from "./lib/accountFetch";
 import { BarChart3, Image, Loader2, LogOut, Plus, RefreshCw, ShieldCheck, ShieldOff, Trash2, Users, X } from "lucide-react";
 import App from "./App";
 import { Wallet } from "lucide-react";
@@ -16,7 +17,7 @@ const MODULE_OPTIONS: Array<{ id: WorkbenchModule; label: string }> = [
 
 type View = "workbench" | "users" | "usage" | "costs" | "personal";
 
-function LoginScreen({ onSignedIn }: { onSignedIn: (user: WorkbenchUser) => void }) {
+function LoginScreen({ onSignedIn, notice }: { onSignedIn: (user: WorkbenchUser) => void; notice:string }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -38,6 +39,7 @@ function LoginScreen({ onSignedIn }: { onSignedIn: (user: WorkbenchUser) => void
   return <main className="login-screen"><form className="login-form" onSubmit={submit}>
     <div className="login-mark"><Image size={26} /></div>
     <p className="eyebrow">AI Image Workbench</p><h1>登录工作台</h1>
+    {notice && <p role="status" className="inline-error">{notice}</p>}
     <label className="field"><span>用户名</span><input autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} required /></label>
     <label className="field"><span>密码</span><input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
     {error && <p className="inline-error">{error}</p>}
@@ -329,25 +331,62 @@ export default function AuthenticatedApp() {
   const helpDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { if (help) helpDialog.current?.showModal(); }, [help]);
   const [view, setView] = useState<View>("workbench");
-  useEffect(() => { void getCurrentUser().then(setUser).catch(() => setUser(null)).finally(() => setReady(true)); }, []);
+  const [notice,setNotice]=useState("");
+  useLayoutEffect(()=>user ? bindAccount(user.accountId) : undefined,[user?.accountId]);
+  useEffect(() => {
+    let live=true;
+    void getCurrentUser().then(fresh=>{if (live) setUser(fresh);})
+      .catch(()=>{if (live) setUser(null);}).finally(()=>{if (live) setReady(true);});
+    return ()=>{live=false;};
+  }, []);
   useEffect(()=>{
-    if (!user || user.role==="admin" || !user.modules?.includes("official-video")) return;
+    if (!user) return;
     const current=user;
-    const check=async()=>{
-      if (document.hidden) return;
-      const fresh=await getCurrentUser().catch(()=>null);
-      if (fresh && fresh.accountId===current.accountId && fresh.volcanoCostAccess!==current.volcanoCostAccess) {
-        setUser(previous=>previous?.accountId===fresh.accountId ? fresh : previous);
-        setView(v=>!canSeeCosts(fresh) && (v==="costs" || v==="personal") ? "workbench" : v);
-      }
+    let live=true;
+    const clearStaleTab=()=>{
+      if (!live) return;
+      live=false;
+      setUser(null);
+      setView("workbench");
+      setHelp(null);
+      setNotice("登录账号已切换或会话已失效。此页已清空，请确认账号后重新登录。");
     };
-    const timer=window.setInterval(check,60_000);
-    document.addEventListener("visibilitychange",check);
-    return ()=>{clearInterval(timer);document.removeEventListener("visibilitychange",check);};
+    const check=async()=>{
+      try {
+        const fresh=await getCurrentUser();
+        if (!live) return;
+        if (!fresh || fresh.accountId!==current.accountId) return clearStaleTab();
+        if (fresh.volcanoCostAccess!==current.volcanoCostAccess || fresh.role!==current.role ||
+            fresh.modules?.join()!==current.modules?.join()) {
+          setUser(fresh);
+          setView(v=>!canSeeCosts(fresh) && (v==="costs" || v==="personal") ? "workbench" : v);
+        }
+      } catch { /* Network failures do not establish a change of identity. */ }
+    };
+    const visible=()=>{if (!document.hidden) void check();};
+    const changed=(event:StorageEvent)=>{if (event.key===sessionChangedKey) void check();};
+    const invalid=(event:Event)=>{if ((event as CustomEvent).detail===current.accountId) clearStaleTab();};
+    const timer=window.setInterval(visible,60_000);
+    window.addEventListener(sessionInvalidEvent,invalid);
+    window.addEventListener("storage",changed);
+    window.addEventListener("focus",visible);
+    window.addEventListener("pageshow",visible);
+    document.addEventListener("visibilitychange",visible);
+    return ()=>{
+      live=false;
+      clearInterval(timer);
+      window.removeEventListener(sessionInvalidEvent,invalid);
+      window.removeEventListener("storage",changed);
+      window.removeEventListener("focus",visible);
+      window.removeEventListener("pageshow",visible);
+      document.removeEventListener("visibilitychange",visible);
+    };
   },[user]);
   if (!ready) return <main className="boot-screen"><Loader2 className="spin" size={26} /></main>;
-  if (!user) return <LoginScreen onSignedIn={setUser} />;
-  async function logout() { await signOut(); setUser(null); setView("workbench"); }
+  if (!user) return <LoginScreen notice={notice} onSignedIn={fresh=>{
+    setNotice("");setUser(fresh);notifySessionChange();
+  }} />;
+  async function logout() { await signOut(); setUser(null); setView("workbench"); setHelp(null); notifySessionChange(); }
   const showCosts=(view==="costs" || view==="personal") && canSeeCosts(user);
   return <div className="protected-shell"><aside className="app-sidebar"><div className="brand"><span className="brand-mark"><Image size={22} /></span><span>image ai -- ice</span></div><nav><button className={view === "workbench" ? "active" : ""} onClick={() => setView("workbench")}><Image size={19} />工作台</button>
       {canSeeCosts(user) && <button className={showCosts ? "active" : ""} onClick={()=>setView("costs")}><Wallet size={19}/>火山费用</button>}

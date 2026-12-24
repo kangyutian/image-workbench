@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { accountFetch } from "./lib/accountFetch";
 import { ArrowUpRight, ChevronRight, Download, RefreshCw, Wallet } from "lucide-react";
 import type { VolcanoCostAccess, WorkbenchUser } from "./authApi";
 
@@ -70,7 +71,7 @@ export function useCosts(actor:string,scope:Scope,month="",revision="") {
       const query=new URLSearchParams({scope});
       if (month) query.set("month",month);
       try {
-        const response=await fetch(endpoint+"?"+query,{signal:current.signal,cache:"no-store",headers:{"X-Workbench-Account":actor}});
+        const response=await accountFetch(endpoint+"?"+query,{signal:current.signal,cache:"no-store",headers:{"X-Workbench-Account":actor}});
         const data=await response.json();
         if (!response.ok || data.report?.scope!==scope) throw new Error(data.message || "费用数据不可用。");
         if (active && !current.signal.aborted) setState({key,report:data.report});
@@ -149,7 +150,7 @@ function Reconciliation({report,actor}:{report:Report;actor:string}) {
   const check=async()=>{
     setBusy(true); setError(""); setResult(undefined);
     try {
-      const response=await fetch(endpoint+"/reconcile",{method:"POST",
+      const response=await accountFetch(endpoint+"/reconcile",{method:"POST",
         headers:{"Content-Type":"application/json","X-Workbench-Account":actor},
         body:JSON.stringify({month:report.selectedMonth,model})});
       const data=await response.json();

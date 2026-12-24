@@ -21,10 +21,12 @@ export type CanvasExport = {
   error?: string;
 };
 
+import { accountFetch } from "./accountFetch";
+
 const base = "/workbench/volcano-video/canvases";
 
 async function request(path: string, init?: RequestInit) {
-  const response = await fetch(base + path, { ...init, headers: { "Content-Type": "application/json" } });
+  const response = await accountFetch(base + path, { ...init, headers: { "Content-Type": "application/json" } });
   const body = await response.json().catch(() => null);
   if (!response.ok || !body) throw new Error(body?.message || "画布请求失败。");
   return body;
