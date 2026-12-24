@@ -40,6 +40,7 @@ export interface VolcanoVideoTask {
   error: string;
   providerStatus?: string;
   estimatedMicroCny?: number;
+  excludedFromBilling?: boolean;
   providerUsage?: { completion_tokens?: number; total_tokens?: number; tool_usage?: { web_search?: number } };
   warning?: string;
   submissionUncertain?: boolean;

@@ -141,3 +141,33 @@ test("personal, team, daily and model totals multiply the API usage price once w
     assert.equal(row.microCny,quote);
   }
 });
+
+test("billing start includes Beijing midnight and excludes earlier test costs, pending records and old months", () => {
+  const billingFrom="2026-10-01";
+  const before="2026-09-30T15:59:59.999Z";
+  const inputs=[entry("old","one",{createdAt:before}),entry("pending","one",{createdAt:before,status:"error"}),
+    entry("missing","two",{createdAt:before,providerTokens:0}),entry("new")];
+  const options={entries:inputs,getTask:()=>task(),actor:{...users[0],role:"admin"},users,now,billingFrom,payBps:4000};
+  for (const scope of ["self","team"]) {
+    const result=costs.volcanoReport({...options,scope});
+    assert.equal(result.billingFrom,billingFrom);
+    assert.equal(result.totals.today.success,1);
+    assert.equal(result.totals.yesterday.tokens,0);
+    assert.equal(result.totals.yesterday.review,0);
+    assert.equal(result.totals.yesterday.unknown,0);
+    assert.equal(result.totals.month.microCny,36_800_000);
+    const old=costs.volcanoReport({...options,scope,month:"2026-09"});
+    assert.equal(old.totals.selected.success,0);
+    assert.ok(old.accounts.every(row=>!row.days.length && !row.models.length));
+  }
+  const sameMonth=costs.volcanoReport({...options,billingFrom:"2026-09-30",month:"2026-09",
+    entries:[entry("first","one",{createdAt:"2026-09-01T00:00:00Z"}), ...inputs]});
+  assert.deepEqual(sameMonth.accounts[0].days.map(day=>day.date),["2026-09-30"]);
+  assert.equal(sameMonth.totals.selected.success,1);
+  const quote={...task(),status:"done",input:{resolution:"720p",modelId:inputs[0].modelId},providerUsage:{total_tokens:1000}};
+  assert.equal(costs.videoCostForOwner({...quote,createdAt:before},users[0],4000,billingFrom),null);
+  assert.equal(costs.videoCostForOwner({...quote,createdAt:inputs.at(-1).createdAt},users[0],4000,billingFrom),36800);
+  assert.equal(costs.billingStart({MOMA_SEEDANCE_BILLING_FROM:billingFrom}),billingFrom);
+  assert.throws(()=>costs.billingStart({MOMA_SEEDANCE_BILLING_FROM:"2026-02-30"}));
+  assert.throws(()=>costs.billingStart({MOMA_SEEDANCE_BILLING_FROM:"2026-1-1"}));
+});

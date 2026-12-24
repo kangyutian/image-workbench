@@ -14,7 +14,7 @@ type Account = Periods & {
   days:(Metric & {date:string})[]; models:(Metric & {model:string})[];
 };
 type Report = {
-  date:string; selectedMonth:string; scope:Scope; generatedAt:string;
+  date:string; selectedMonth:string; scope:Scope; generatedAt:string; billingFrom?:string;
   totals:Periods; accounts:Account[]; deductionsConfigured?:boolean; payBps:number;
 };
 type Deduction = {
@@ -183,7 +183,8 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
   const total=filteredTotal(rows,report?.payBps ?? 10000);
   return <section className="cost-page" aria-label="火山费用">
     <header><div><h1>火山费用</h1>
-      <p>{scope==="team"?"团队用量":user.username+" 的用量"}按任务提交时间统计，使用北京时间。</p></div>
+      <p>{scope==="team"?"团队用量":user.username+" 的用量"}按任务提交时间统计，使用北京时间。
+        {report?.billingFrom && <>从 {report.billingFrom} 起算，此前的测试任务不计入用量和费用。</>}</p></div>
       <div className="cost-tools">
         {canViewTeam && <div className="cost-toggle">{(["self","team"] as const).map(v=>
           <button type="button" key={v} aria-pressed={scope===v} onClick={()=>{setScope(v); setSearch("");}}>{v==="self"?"我的费用":"团队费用"}</button>)}</div>}

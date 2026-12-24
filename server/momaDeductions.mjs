@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { beijingDay, validCostMonth } from "./volcanoCosts.mjs";
+import { beijingDay, billingStart, inBillingPeriod, validCostMonth } from "./volcanoCosts.mjs";
 
 export function deductionsConfigured(env = process.env) {
   return Boolean(env.MOMA_OPENAPI_ACCESS_KEY?.trim() && env.MOMA_OPENAPI_SECRET_KEY?.trim());
@@ -32,11 +32,16 @@ export async function readDeductions({env=process.env, month, model="2.0", tasks
   const [year,number] = month.split("-").map(Number);
   const endTime = new Date(Math.min(Date.UTC(year,number,1), now.getTime()+8*3600_000))
     .toISOString().slice(0,19).replace("T"," ");
+  const from = billingStart(env);
+  const beginTime = (from && from > month+"-01" ? from : month+"-01")+" 00:00:00";
+  if (from && beginTime >= endTime) return {month,model,endTime,unmatched:0,accounts:[]};
   // A provider ID must identify exactly one account. No assignment from current Key bindings.
   const owners = new Map();
+  const excluded = new Set();
   for (const task of tasks) {
     const id = task.providerTaskId;
     if (!id || task.input?.provider !== "volcano-official" || task.volcanoCredential?.provider !== "cme") continue;
+    if (from && !inBillingPeriod(task.createdAt,from)) excluded.add(id);
     owners.set(id,owners.has(id) ? null : task.accountId);
   }
   const byAccount = new Map();
@@ -47,7 +52,7 @@ export async function readDeductions({env=process.env, month, model="2.0", tasks
       const response = await request(signedUrl(env),{
         method:"POST", redirect:"error", signal,
         headers:{"Content-Type":"application/json","pool-id":"CIDC-CORE-00"},
-        body:JSON.stringify({pageNo,pageSize:100,beginTime:month+"-01 00:00:00",endTime,
+        body:JSON.stringify({pageNo,pageSize:100,beginTime,endTime,
           modelName:"AICC-Doubao-Seedance-"+model}),
       });
       if (!response.ok) throw new Error();
@@ -55,6 +60,7 @@ export async function readDeductions({env=process.env, month, model="2.0", tasks
       const total=Number(body?.total);
       if (state!=="OK" || !Array.isArray(body?.data) || !Number.isSafeInteger(total) || total<0 || body?.total==null) throw new Error();
       for (const row of body.data) {
+        if (excluded.has(row.taskId)) continue;
         const id=owners.get(row.taskId);
         if (!id) { unmatched++; continue; }
         const amount=Number(row.costAmount), tokens=Number(row.totalTokens);

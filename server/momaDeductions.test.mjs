@@ -31,3 +31,20 @@ test("resource deductions match task IDs only, not a Key owner or a RAM username
   await assert.rejects(readDeductions({...opts,request:async()=>{throw Error("fake-secret")}}),e=>!e.message.includes("fake"));
   await assert.rejects(readDeductions({...opts,request:async()=>Response.json({state:"OK",body:{total:2,data:[]}})}));
 });
+
+test("billing start narrows resource reconciliation and skips entirely excluded months",async()=>{
+  let calls=0;
+  const opts={env:{...env,MOMA_SEEDANCE_BILLING_FROM:"2026-10-02"},now:new Date("2026-10-03T02:00:00Z"),
+    tasks:[{...tasks[0],createdAt:"2026-10-01T15:59:59Z"},{...tasks[0],providerTaskId:"p3",createdAt:"2026-10-01T16:00:00Z"}],
+    request:async(url,init)=>{
+      calls++;
+      assert.equal(JSON.parse(init.body).beginTime,"2026-10-02 00:00:00");
+      return Response.json({state:"OK",body:{total:2,data:["p1","p3"].map(taskId=>({taskId,totalTokens:100,costAmount:2}))}});
+    }};
+  assert.deepEqual((await readDeductions({...opts,month:"2026-09"})).accounts,[]);
+  assert.equal(calls,0);
+  const current=await readDeductions({...opts,month:"2026-10"});
+  assert.equal(calls,1);
+  assert.deepEqual(current.accounts,[{accountId:"one",count:1,points:2,tokens:100}]);
+  assert.equal(current.unmatched,0);
+});

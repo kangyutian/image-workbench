@@ -26,6 +26,22 @@ export function beijingDay(ms) {
   return new Date(ms + 8 * 3600_000).toISOString().slice(0,10);
 }
 
+// Apply the reporting boundary on reads only. The original usage ledger is
+// retained so a repair or a result recovery cannot reintroduce test spend.
+export function billingStart(env = process.env) {
+  const day = env.MOMA_SEEDANCE_BILLING_FROM?.trim();
+  if (!day) return undefined;
+  const ms = Date.parse(day + "T00:00:00+08:00");
+  if (!/^20\d\d-\d\d-\d\d$/.test(day) || !Number.isFinite(ms) || beijingDay(ms) !== day) {
+    throw new Error("火山计费起始日无效，请按 YYYY-MM-DD 设置。");
+  }
+  return day;
+}
+
+export function inBillingPeriod(createdAt, from = billingStart()) {
+  return !from || Date.parse(createdAt) >= Date.parse(from + "T00:00:00+08:00");
+}
+
 export function validCostMonth(month, today) {
   return typeof month === "string" && /^20\d\d-(0[1-9]|1[0-2])$/.test(month) && month <= today.slice(0,7);
 }
@@ -90,14 +106,15 @@ function addBucket(map, label, value) {
   add(map.get(label),value);
 }
 
-export function videoCostForOwner(task,owner,payBps=process.env.MOMA_SEEDANCE_PAY_BPS) {
+export function videoCostForOwner(task,owner,payBps=process.env.MOMA_SEEDANCE_PAY_BPS,billingFrom=billingStart()) {
   if (!owner?.accountId || owner.accountId!==task.accountId || !costScopeAllowed(owner,"self")) return null;
+  if (!inBillingPeriod(task.createdAt,billingFrom)) return null;
   try { payBps = paymentRate(payBps); } catch { return null; }
   const value = charge({status:task.status,modelId:task.input?.modelId,providerTokens:task.providerUsage?.total_tokens},task);
   return priced(value,payBps).microCny || null;
 }
 
-export function volcanoReport({entries,getTask,users,actor,scope="self",month,now=new Date(),payBps=process.env.MOMA_SEEDANCE_PAY_BPS}) {
+export function volcanoReport({entries,getTask,users,actor,scope="self",month,now=new Date(),payBps=process.env.MOMA_SEEDANCE_PAY_BPS,billingFrom=billingStart()}) {
   if (!actor?.accountId || !costScopeAllowed(actor,scope)) throw new Error("没有费用查看权限。");
   payBps = paymentRate(payBps);
   const date = beijingDay(now.getTime());
@@ -126,6 +143,7 @@ export function volcanoReport({entries,getTask,users,actor,scope="self",month,no
     const ms = Date.parse(entry.createdAt);
     if (!Number.isFinite(ms) || ms > now.getTime()) continue;
     const day = beijingDay(ms);
+    if (billingFrom && day < billingFrom) continue;
     const periodsToAdd = [];
     if (day === date) periodsToAdd.push("today");
     if (day === yesterday) periodsToAdd.push("yesterday");
@@ -150,7 +168,7 @@ export function volcanoReport({entries,getTask,users,actor,scope="self",month,no
     month:priced(row.month,payBps), selected:priced(row.selected,payBps),
   });
   return {
-    date, selectedMonth, scope, generatedAt:now.toISOString(), totals:pricedPeriods(totals), payBps,
+    date, selectedMonth, scope, billingFrom, generatedAt:now.toISOString(), totals:pricedPeriods(totals), payBps,
     accounts:[...accounts.values()].map(({days,models,...row})=>({
       ...row,...pricedPeriods(row),
       days:[...days].map(([date,m])=>({date,...priced(m,payBps)})).sort((a,b)=>b.date.localeCompare(a.date)),

@@ -189,3 +189,19 @@ test("a confirmed generation with an interrupted local save has known usage",()=
   assert.equal(summary.totals.reviewTokens,0);
   assert.equal(summary.accounts[0].exceptions?.length||0,0);
 });
+
+test("volcano billing start excludes pre-launch usage in all ranges without changing other providers", () => {
+  const old={owner:"alice",accountId:"a",taskId:"test",status:"done",kind:"video",provider:"volcano-official",
+    providerTokens:100,createdAt:"2026-09-10T15:59:59.999Z",billingRecords:[]};
+  const options={volcanoBillingFrom:"2026-09-11",entries:[old,{...old,taskId:"live",createdAt:"2026-09-10T16:00:00Z",providerTokens:20},
+    {...old,taskId:"other",provider:"wavespeed",providerTokens:0,kind:"image",amountUsd:3}]};
+  const total=summarizeUsage(options);
+  assert.equal(total.totals.providerTokens,20);
+  assert.equal(total.totals.taskCount,2);
+  assert.equal(total.totals.amountUsd,3);
+  const volcano=summarizeUsage({...options,module:"official-video",range:{from:"2026-09-10",to:"2026-09-11",groupBy:"day"}});
+  assert.equal(volcano.volcanoBillingFrom,options.volcanoBillingFrom);
+  assert.equal(volcano.totals.taskCount,1);
+  assert.deepEqual(volcano.timeSeries.map(row=>row.providerTokens),[0,20]);
+  assert.deepEqual(volcano.accounts[0].timeSeries.map(row=>row.taskCount),[0,1]);
+});

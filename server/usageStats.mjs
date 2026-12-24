@@ -1,4 +1,5 @@
 import { legacyAccountId } from "./accountIdentity.mjs";
+import { billingStart } from "./volcanoCosts.mjs";
 
 function roundMoney(value) {
   return Number((Number(value || 0)).toFixed(6));
@@ -151,7 +152,7 @@ function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
   if (["failed", "unresolved"].includes(entry.billingSync?.status)) model.billingFailedCount += 1;
 }
 
-export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pendingSyncCount = 0, users = [], entries = [], range = null, module = "all" }) {
+export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pendingSyncCount = 0, users = [], entries = [], range = null, module = "all", volcanoBillingFrom = billingStart() }) {
   const normalizedModule = normalizeUsageModule(module);
   const accounts = new Map();
   const timeBuckets = buildTimeBuckets(range);
@@ -171,6 +172,7 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
     const username = String(entry?.owner || "");
     if (!username) continue;
     const taskKey = dateKey(entry.createdAt);
+    if (entry.provider === "volcano-official" && volcanoBillingFrom && (!taskKey || taskKey < volcanoBillingFrom)) continue;
     const taskInRange = !range || inRange(taskKey, range);
     const billingRecords = range ? billingRecordsInRange(entry, range) : entry.billingRecords;
     if (range && !taskInRange && billingRecords.length === 0) continue;
@@ -246,6 +248,7 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
 
   const result = {
     module: normalizedModule,
+    volcanoBillingFrom,
     trackingStartedAt,
     lastSyncedAt,
     pendingSyncCount: Math.max(0, Number(pendingSyncCount) || 0),

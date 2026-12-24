@@ -59,6 +59,7 @@ export interface UsageAccountSummary {
 export interface UsageSummary {
   module: UsageModuleFilter;
   trackingStartedAt: string;
+  volcanoBillingFrom?: string;
   lastSyncedAt: string | null;
   pendingSyncCount: number;
   totals: Omit<UsageAccountSummary, "accountId" | "username" | "status" | "role" | "models">;

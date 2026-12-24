@@ -319,7 +319,8 @@ function UsageManagement({ volcanoOnly = false }: { volcanoOnly?: boolean }) {
         <div className="usage-table-head"><span>账号</span><span>任务数</span><span>成功 / 失败</span><span>结果数</span><span>{usageModule === "official-video" ? "上游 tokens" : "WaveSpeed 费用"}</span></div>
         <div className="usage-account-list">{usage.accounts.length === 0 ? <div className="user-loading">暂无账号记录</div> : usage.accounts.map((account) => <UsageAccountRow account={account} module={usageModule} key={`${account.accountId}:${account.username}`} />)}</div>
       </section>
-      <p className="usage-footnote">统计从 {formatDate(usage.trackingStartedAt)} 开始，按北京时间汇总。火山视频按工作台账号记录成功任务已知的 token 用量，待核和未知用量不计入合计。{!official && "美元金额仅包括 WaveSpeed Billing 已匹配的扣费记录。"}</p>
+      <p className="usage-footnote">{(!official || !usage.volcanoBillingFrom) && <>统计从 {formatDate(usage.trackingStartedAt)} 开始。</>}
+        {usage.volcanoBillingFrom && <>火山视频从 {usage.volcanoBillingFrom} 起算。</>}按北京时间汇总。火山视频按工作台账号记录成功任务已知的 token 用量，待核和未知用量不计入合计。{!official && "美元金额仅包括 WaveSpeed Billing 已匹配的扣费记录。"}</p>
     </> : null}
   </section>;
 }

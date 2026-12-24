@@ -28,7 +28,7 @@ import { envKeyForImage2Model, image2EndpointFor } from "./server/image2Models.m
 import { isKlingImageRequest, klingImageModelInfo, klingImagePayloadFor, normalizeKlingImageInput, requiresDedicatedKlingImageKey, validateKlingImageInput } from "./server/klingImageModels.mjs";
 import { cutoutEndpointFor, cutoutEnvKey, cutoutPayloadFor, isCutoutRequest, normalizeCutoutInput, validateCutoutInput } from "./server/cutoutModels.mjs";
 import { UsageLedger } from "./server/usageLedger.mjs";
-import { costAccess, costAccessLevels, costScopeAllowed, volcanoReport, videoCostForOwner } from "./server/volcanoCosts.mjs";
+import { costAccess, costAccessLevels, costScopeAllowed, inBillingPeriod, volcanoReport, videoCostForOwner } from "./server/volcanoCosts.mjs";
 import { deductionsConfigured, readDeductions } from "./server/momaDeductions.mjs";
 import { UsageSynchronizer } from "./server/usageSynchronizer.mjs";
 import { normalizeUsageModule, normalizeUsageRange, summarizeUsage } from "./server/usageStats.mjs";
@@ -2248,6 +2248,7 @@ function missingVideoReferences(task, owner) {
 
 function publicVideoTask(task, owner) {
   const result = publicTask(task);
+  if (!inBillingPeriod(task.createdAt)) result.excludedFromBilling = true;
   const estimate = videoCostForOwner(task,owner);
   if (estimate !== null) result.estimatedMicroCny = estimate;
   result.missingReferences = missingVideoReferences(task, owner);

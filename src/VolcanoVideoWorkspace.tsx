@@ -661,7 +661,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
             {task.missingReferences && !task.submissionUncertain && <p className="volcano-video-task-warning">原参考素材已过期或不可访问。{task.resumeAvailable ? "恢复已有结果无需重新上传。" : "请复用提示词和参数并重新上传素材。"}</p>}
             {checkResult?.id === task.id && <p role={checkResult.failed ? "alert" : "status"}>{checkResult.message}</p>}
             {task.warning && <p className="volcano-video-task-warning">{task.warning}</p>}
-            {!!task.providerUsage?.total_tokens && <small className="volcano-video-usage">本次用量 {task.providerUsage.total_tokens.toLocaleString()} tokens
+            {task.excludedFromBilling ? <small className="volcano-video-usage">测试期任务 · 不计入用量和费用</small>
+              : !!task.providerUsage?.total_tokens && <small className="volcano-video-usage">本次用量 {task.providerUsage.total_tokens.toLocaleString()} tokens
               {onShowCosts && task.estimatedMicroCny != null && <> · 预估 {formatVideoCost(task.estimatedMicroCny)}</>}
             </small>}
             <div className="volcano-video-task-actions">
