@@ -930,7 +930,14 @@ button:disabled { cursor: not-allowed; opacity: 0.62; }
 .volcano-prompt-heading small { color: #617182; font-variant-numeric: tabular-nums; }
 .volcano-video-references { display: grid; gap: 10px; grid-area: references; min-width: 0; }
 .volcano-video-composer .volcano-video-form-footer { grid-area: footer; }
-.volcano-video-form-footer > div { display: flex; flex-wrap: wrap; gap: 9px; justify-content: flex-end; }
+.volcano-video-form-footer > div { display: flex; flex-wrap: wrap; gap: 9px; justify-content: flex-end; margin-left: auto; }
+.volcano-video-form-footer > span { flex: 1 1 210px; line-height: 1.6; }
+.volcano-estimate { display: grid; gap: 3px; margin-left: auto; text-align: right; }
+.volcano-estimate > span { color: #344c60; font-size: 13px; font-weight: 600; }
+.volcano-video-form .volcano-estimate strong, .volcano-draft-estimate { color: #06746c; font-size: 18px; font-variant-numeric: tabular-nums; }
+.volcano-estimate small { color: #586e80; font-size: 12px; line-height: 1.5; }
+.volcano-draft-estimate { font-size: 13px; }
+.volcano-batch-item > div { overflow-wrap: anywhere; }
 .volcano-video-catalog-note { color: #627488; font-size: 12px; margin: -4px 0 0; }
 .volcano-video-form .field { display: grid; gap: 7px; min-width: 0; }
 .volcano-video-form .field > span { color: #526273; font-size: 12px; font-weight: 700; }
@@ -966,7 +973,7 @@ button:disabled { cursor: not-allowed; opacity: 0.62; }
 .volcano-audio-toggle span { display: grid; gap: 2px; }
 .volcano-audio-toggle strong { color: #263646; font-size: 13px; }
 .volcano-audio-toggle small { color: #71808e; font-size: 11px; }
-.volcano-video-form-footer { align-items: center; border-top: 1px solid #e2e8ed; color: #71808e; display: flex; font-size: 12px; gap: 12px; justify-content: space-between; padding-top: 14px; }
+.volcano-video-form-footer { align-items: center; border-top: 1px solid #e2e8ed; color: #71808e; display: flex; flex-wrap: wrap; font-size: 12px; gap: 12px; justify-content: space-between; padding-top: 14px; }
 .volcano-video-form-footer .primary { align-items: center; display: inline-flex; gap: 7px; justify-content: center; min-width: 126px; }
 .volcano-video-setup,
 .volcano-video-alert { align-items: center; border: 1px solid #ead6a7; border-radius: 5px; color: #735b21; display: flex; font-size: 13px; gap: 9px; padding: 11px 13px; }
@@ -1046,6 +1053,10 @@ button:disabled { cursor: not-allowed; opacity: 0.62; }
 .usage-admin.volcano-usage-panel { padding: 0; }
 .usage-summary-grid.usage-summary-video { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
+@media (max-width: 1160px) {
+  .volcano-video-form-footer > span { flex: 0 0 auto; width: 100%; }
+  .volcano-video-form-footer > .volcano-estimate { flex: 1 1 220px; margin-left: 0; text-align: left; }
+}
 @media (max-width: 1040px) {
   .volcano-video-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .volcano-audio-toggle { align-self: center; }
@@ -1053,6 +1064,10 @@ button:disabled { cursor: not-allowed; opacity: 0.62; }
 
 @media (max-width: 700px) {
   .volcano-video-task { grid-template-columns: 1fr; }
+  .volcano-estimate { margin-left: 0; text-align: left; }
+  .volcano-batch-item { border-top: 1px solid #e2e8ed; padding-top: 12px; }
+  .volcano-batch-item.volcano-video-image-preview > div { flex-basis: 100%; }
+  .volcano-draft-estimate { margin-right: auto; }
   .volcano-video-task-meta time { margin-left: 0; width: 100%; }
   .volcano-video-settings { grid-template-columns: 1fr 1fr; }
   .volcano-video-form { padding: 14px; }
@@ -1064,7 +1079,9 @@ button:disabled { cursor: not-allowed; opacity: 0.62; }
   .volcano-video-settings { grid-template-columns: 1fr; }
   .volcano-video-form-footer { align-items: stretch; flex-direction: column; }
   .volcano-video-form-footer .primary { width: 100%; }
-  .volcano-video-form-footer > div { display: grid; grid-template-columns: 1fr; }
+  .volcano-video-form-footer > div { display: grid; grid-template-columns: 1fr; margin-left: 0; }
+  .volcano-video-form-footer > .volcano-estimate { flex: none; }
+  .volcano-draft-estimate { width: 100%; }
   .usage-summary-grid.usage-summary-video { grid-template-columns: minmax(0, 1fr); }
 }
 

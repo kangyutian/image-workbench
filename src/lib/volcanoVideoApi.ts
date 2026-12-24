@@ -54,6 +54,7 @@ export interface VolcanoVideoCapabilities {
   configured: boolean;
   teamGallery?: boolean;
   provider?: "cme" | "ark";
+  estimatePricing?: { payBps: number; rates: Record<string, Record<string, [number, number]>> };
   configurationMessage?: string;
   models: Array<{ id: VolcanoVideoModelId; label: string; minDuration: number; maxDuration: number; maxImages: number; maxVideos: number; maxAudios: number; maxReferenceVideoDuration?: number; maxTotalReferenceVideoDuration?: number; resolutions: string[] }>;
   unavailableModels?: string[];

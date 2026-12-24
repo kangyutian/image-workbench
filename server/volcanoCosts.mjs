@@ -60,6 +60,20 @@ function paymentRate(value) {
   return Number(value);
 }
 
+// The editor can quote locally without sending drafts to the provider. Expose
+// only the tariff rows available to this account, using the report's discount.
+export function videoEstimatePricing(user, provider, models, payBps = process.env.MOMA_SEEDANCE_PAY_BPS) {
+  if (provider !== "cme" || !costScopeAllowed(user, "self")) return undefined;
+  try { payBps = paymentRate(payBps); } catch { return undefined; }
+  const available = {};
+  for (const [id, model] of Object.entries(models)) {
+    const tariff = rates.get(id);
+    if (!model.apiModelId || !tariff) continue;
+    available[id] = Object.fromEntries(Object.entries(tariff).filter(([res]) => model.resolutions.includes(res)));
+  }
+  return { payBps, rates: available };
+}
+
 // MoMA returns completion_tokens. The tariff is in yuan per million tokens,
 // so units * tariff is the original, undiscounted amount in micro-yuan.
 function priced(value, payBps) {

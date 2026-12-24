@@ -20,6 +20,7 @@ before(async () => {
       const root = createRoot(document.querySelector("main"));
       window.show = scope => root.render(<React.StrictMode>
         {scope && <VolcanoVideoWorkspace draftScope={scope} username="tester" adminUsage={<div>测试用量</div>}
+          onShowCosts={window.costsEnabled ? () => {} : undefined}
           onManageKeys={() => document.title = "manage"} />}
       </React.StrictMode>);
       window.show("account-A");
@@ -46,7 +47,11 @@ async function setup(t, options = {}) {
   const actions = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
-  page.on("dialog", dialog => dialog.accept());
+  page.on("dialog", dialog => {
+    if (!options.confirmations) return dialog.accept();
+    options.confirmations.push(dialog.message());
+    return dialog.dismiss();
+  });
   await page.route("**/*", async route => {
     const req = route.request(), path = new URL(req.url()).pathname;
     const reply = (json, status = 200) => route.fulfill({ status, json });
@@ -90,6 +95,7 @@ async function setup(t, options = {}) {
     return route.abort();
   });
   if (options.noStorage) await page.addInitScript(() => Object.defineProperty(window, "indexedDB", { value: undefined }));
+  if (options.costs) await page.addInitScript(() => { window.costsEnabled = true; });
   await page.goto("https://volcano.invalid/");
   const prompt = page.getByLabel("提示词", { exact: true });
   const button = name => page.getByRole("button", { name, exact: true });
@@ -98,12 +104,45 @@ async function setup(t, options = {}) {
   return { page, posts, lookups, stages, actions, prompt, button, upload, expectPrompt };
 }
 
+browserTest("quotes update before submission and include only the queued drafts in the batch confirmation", async t => {
+  const pro = { ...model, id: "doubao-seedance-2.5", label: "Seedance 2.5", maxDuration: 30, resolutions: ["720p", "1080p"] };
+  const confirmations = [];
+  const { page, button, prompt, posts } = await setup(t, { costs: true, confirmations, capabilities: {
+    models: [model, pro], estimatePricing: { payBps: 4000, rates: {
+      [model.id]: { "720p": [92, 56] }, [pro.id]: { "720p": [140, 84], "1080p": [154, 92] },
+    } },
+  } });
+  const quote = page.getByLabel("本次预估费用");
+  await quote.getByText("¥4.01").waitFor();
+  await prompt.fill("@");
+  await page.getByRole("option", { name: /镜头/ }).click();
+  await quote.getByText("¥4.37").waitFor();
+  await button("加入批量任务").click();
+  await quote.getByText("¥4.01").waitFor();
+  for (const [label, value] of [["模型", pro.id], ["时长", "15"], ["分辨率", "1080p"]]) {
+    await page.locator(".volcano-video-settings").getByLabel(label).selectOption(value);
+  }
+  await quote.getByText("¥45.03").waitFor();
+  await prompt.fill("第二条");
+  await button("加入批量任务").click();
+  const batch = page.getByRole("region", { name: "批量视频任务" });
+  await batch.getByText(/预估合计.*¥49\.41/).waitFor();
+  await page.locator(".volcano-video-settings").getByLabel("时长").selectOption("-1");
+  await quote.getByText("¥12.10–¥89.94").waitFor();
+  await button("批量提交").click();
+  assert.match(confirmations[0], /预估合计.*¥49\.41/);
+  await batch.getByRole("button", { name: "移除" }).first().click();
+  await batch.getByText(/预估合计.*¥45\.03/).waitFor();
+  assert.equal(posts.length, 0);
+});
+
 browserTest("the separate team gallery labels and filters videos without adding them to personal tasks", async t => {
   const videos=Array.from({length:14},(_,i)=>({id:"team-"+i,username:i%2?"alpha":"beta",createdAt:task.createdAt}));
   const galleryAccounts=[];
   const {page,button}=await setup(t,{capabilities:{teamGallery:true},videos,galleryAccounts,
     tasks:[{...task,status:"done",results:[{url:"/mine.mp4"}]}]});
   await button("查看团队成片").click();
+  assert.equal(await page.getByLabel("本次预估费用").count(), 0);
   const gallery=page.getByRole("region",{name:"团队成片"});
   await gallery.locator("figure").first().waitFor();
   assert.equal(await gallery.locator("figure").count(),12);

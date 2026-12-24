@@ -25,6 +25,14 @@ import {
   type SubmissionAction, type VideoDraft, type VideoReference,
 } from "./lib/volcanoVideoDrafts";
 import { useVideoDraftStorage } from "./lib/useVideoDraftStorage";
+import { estimateVideo, referenceVideoDurations, sumEstimates, type VideoEstimate } from "./lib/volcanoVideoEstimate";
+
+function formatEstimate(estimate: VideoEstimate | null) {
+  if (!estimate) return "暂无法估算";
+  const min = formatVideoCost(estimate.minMicroCny);
+  const max = formatVideoCost(estimate.maxMicroCny);
+  return min === max ? min : `${min}–${max}`;
+}
 
 function LocalImage({ file, number }: { file: File; number: number }) {
   const [url, setUrl] = useState("");
@@ -46,16 +54,11 @@ function referenceVideoDurationError(
   assets: LibraryAsset[],
   limits?: { label: string; maxReferenceVideoDuration?: number; maxTotalReferenceVideoDuration?: number },
 ) {
-  const videoReferences = references.filter((reference) => reference.type === "video");
-  if (!videoReferences.length) return "";
+  const durations = referenceVideoDurations(references, assets);
+  if (!durations.length) return "";
   const fallbackLimit = model.startsWith("doubao-seedance-2.5") ? 30 : 15;
   const maxSingle = limits?.maxReferenceVideoDuration || fallbackLimit;
   const maxTotal = limits?.maxTotalReferenceVideoDuration || fallbackLimit;
-  const durations = videoReferences.map((reference) => {
-    if (!reference.assetId) return null;
-    const asset = assets.find((candidate) => candidate.id === reference.assetId);
-    return asset?.kind === "video" && Number.isFinite(asset.durationSeconds) ? Number(asset.durationSeconds) : undefined;
-  });
   if (durations.some((duration) => duration === undefined)) return "参考视频时长无法读取，请重新上传该视频素材。";
   const knownDurations = durations.filter((duration): duration is number => duration !== null);
   if (knownDurations.some((duration) => duration < 2 || duration > maxSingle)) {
@@ -145,6 +148,20 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const minDuration = modelInfo?.minDuration ?? 4;
   const maxDuration = modelInfo?.maxDuration ?? fallbackMaxDuration;
   const durationOptions = Array.from({ length: maxDuration - minDuration + 1 }, (_, index) => index + minDuration);
+  const canSeeCosts = Boolean(onShowCosts);
+  const quoteConfig = canSeeCosts && capabilities?.configured && capabilities.provider === "cme" ? capabilities : null;
+  const quote = quoteConfig && !needsUpload ? estimateVideo(editor, quoteConfig, assetChoices) : null;
+  const payBps = quoteConfig?.estimatePricing?.payBps;
+  const quoteNote = [
+    payBps && payBps < 10000 ? `已按 ${payBps / 1000} 折计算` : "",
+    duration === -1 ? `智能时长 ${minDuration}–${maxDuration} 秒` : "",
+    ratio === "adaptive" ? "自适应比例" : "",
+    videoCount ? "含参考视频" : "",
+    "以生成后用量为准",
+  ].filter(Boolean).join(" · ");
+  const draftQuotes = new Map(readyDrafts.map(draft => [draft.id, quoteConfig && estimateVideo(draft, quoteConfig, assetChoices)]));
+  const batchEstimate = quoteConfig && readyDrafts.length
+    ? `预估合计 ${formatEstimate(sumEstimates([...draftQuotes.values()]))}` : "";
 
   function changeEditor(changes: Partial<VideoDraft>) {
     void update(previous => ({
@@ -269,7 +286,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       })
       .finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [draftScope]);
+  }, [draftScope, canSeeCosts]);
 
   useEffect(() => { void listVideoTemplates().then(setTemplates).catch(() => undefined); }, []);
 
@@ -399,7 +416,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   }
 
   function submitDrafts() {
-    if (window.confirm(`将提交 ${readyDrafts.length} 个视频任务，可能产生费用。确认批量提交？`)) {
+    const notice = batchEstimate ? `${batchEstimate}，以生成后用量为准` : "可能产生费用";
+    if (window.confirm(`将提交 ${readyDrafts.length} 个视频任务，${notice}。确认批量提交？`)) {
       void submitItems(readyDrafts, "submit");
     }
   }
@@ -607,6 +625,10 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       {submissionNotice(editor)}
       <footer className="volcano-video-form-footer">
         <span>{drafts.length ? `${drafts.length} 个批量草稿 · ` : ""}{capabilities?.teamGallery && "成片和账号名将对所有已开通火山视频的同事可见。"}</span>
+        {quoteConfig && !editor.pending && <output className="volcano-estimate" aria-label="本次预估费用" aria-live="polite" aria-atomic="true">
+          <span>本次预估 <strong>{formatEstimate(quote)}</strong></span>
+          <small>{quote ? quoteNote : needsUpload ? "请先补充参考素材" : "请检查生成参数、单价和参考视频时长"}</small>
+        </output>}
         <div>
           <button className="secondary" type="button" disabled={locked || needsUpload || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
           <button className="primary" type="submit" disabled={locked || !!storageError || !capabilities?.configured || !modelInfo || !hasContent || needsUpload}>
@@ -626,9 +648,16 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     </section>}
 
     {drafts.length > 0 && <section className="panel volcano-video-form" aria-label="批量视频任务">
-      <div className="volcano-video-image-heading"><div><strong>批量任务（{drafts.length}/10）</strong><span>每条任务保留各自的提示词、模型、参数和参考图。</span></div><button className="primary" type="button" disabled={submitting || readingImage || !!storageError || !capabilities?.configured || !readyDrafts.length} onClick={() => void submitDrafts()}>{submitting ? "正在提交" : "批量提交"}</button></div>
-      {drafts.map((draft, index) => <article className="volcano-video-image-preview" key={draft.id}>
-        <div><strong>任务 {index + 1} · {draft.model} · {draft.duration} 秒 · {draft.referenceImages.length + draft.references.filter(item => item.type === "image").length} 张图 · {draft.references.filter(item => item.type === "video").length} 个视频参考</strong><span>{draft.prompt}</span>{submissionNotice(draft)}</div>
+      <div className="volcano-video-image-heading">
+        <div><strong>批量任务（{drafts.length}/10）</strong><span>每条任务保留各自的提示词、模型、参数和参考图。</span></div>
+        {batchEstimate && <output className="volcano-estimate" aria-label="批量预估费用" aria-live="polite">
+          <strong>{batchEstimate}</strong><small>仅计入待提交的 {readyDrafts.length} 条任务</small>
+        </output>}
+        <button className="primary" type="button" disabled={submitting || readingImage || !!storageError || !capabilities?.configured || !readyDrafts.length} onClick={() => void submitDrafts()}>{submitting ? "正在提交" : "批量提交"}</button>
+      </div>
+      {drafts.map((draft, index) => <article className="volcano-video-image-preview volcano-batch-item" key={draft.id}>
+        <div><strong>任务 {index + 1} · {capabilities?.models.find(item => item.id === draft.model)?.label || draft.model} · {draft.duration === -1 ? "智能时长" : `${draft.duration} 秒`} · {draft.resolution} · {draft.referenceImages.length + draft.references.filter(item => item.type === "image").length} 张图 · {draft.references.filter(item => item.type === "video").length} 个视频参考</strong><span>{draft.prompt}</span>{submissionNotice(draft)}</div>
+        {quoteConfig && !draft.pending && <b className="volcano-draft-estimate">预估 {formatEstimate(draftQuotes.get(draft.id) ?? null)}</b>}
         <button className="secondary" type="button" disabled={locked || !!draft.pending} onClick={() => editDraft(draft)}>编辑</button>
         <button className="ghost" type="button" disabled={submitting || !!draft.pending} onClick={() => void update(previous => ({ ...previous, drafts: previous.drafts.filter(item => item.id !== draft.id) }))}>移除</button>
       </article>)}
