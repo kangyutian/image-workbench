@@ -397,7 +397,7 @@ function createVideoDraft(): VideoDraft {
   return { id: createId(), modelId: "seedance-2-mini-image-to-video", prompt: "", startImage: null, endImage: null, motionVideo: null, status: "idle", error: "" };
 }
 
-function App({ user, volcanoUsage, onManageKeys, onGuide }: { user: WorkbenchUser; volcanoUsage?: ReactNode; onManageKeys?: () => void; onGuide: () => void }) {
+function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user: WorkbenchUser; onShowCosts?:()=>void; volcanoUsage?: ReactNode; onManageKeys?: () => void; onGuide: () => void }) {
   const [provider, setProvider] = useState<ProviderId>("image2");
   const [nanoModel, setNanoModel] = useState<NanoModelId>(DEFAULT_IMAGE2_MODEL);
   const [aspectRatio, setAspectRatio] = useState("9:16");
@@ -1449,7 +1449,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide }: { user: WorkbenchUse
             <div className="status-strip"><span>{moduleTasks.length} 个任务</span><span>{resultCount} 个结果</span><span>运行中 {moduleTasks.filter(isPending).length}</span></div>
           </header>}
 
-      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace draftScope={user.accountId} onManageKeys={onManageKeys} adminUsage={volcanoUsage} /> : creationKind === "image" ? <section className="image-batch-desk">
+      {creationKind === "assets" ? <AssetLibraryWorkspace /> : creationKind === "remix" ? <VideoRemixWorkspace /> : creationKind === "official-video" ? <VolcanoVideoWorkspace draftScope={user.accountId} onShowCosts={onShowCosts} onManageKeys={onManageKeys} adminUsage={volcanoUsage} /> : creationKind === "image" ? <section className="image-batch-desk">
         <div className="batch-heading">
           <div>
             <p className="eyebrow">Batch</p>

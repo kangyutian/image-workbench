@@ -1,9 +1,11 @@
 export type WorkbenchRole = "admin" | "user";
 export type WorkbenchModule = "image" | "video" | "cutout" | "print" | "suite" | "remix" | "official-video" | "assets";
 export type UsageModuleFilter = "all" | "official-video";
+export type VolcanoCostAccess = "none" | "self" | "team";
 
 export interface WorkbenchUser {
   accountId: string;
+  volcanoCostAccess?: VolcanoCostAccess;
   volcanoKeyVerifiedAt?: string;
   volcanoBindingId?: string;
   volcanoPendingChecks?: Array<{id:string; createdAt:string}>;
@@ -95,8 +97,14 @@ export async function listUsers(): Promise<WorkbenchUser[]> {
   return (await request("/admin/users")).users;
 }
 
-export async function createUser(username: string, password: string, role: WorkbenchRole, modules: WorkbenchModule[]): Promise<WorkbenchUser> {
-  return (await request("/admin/users", { method: "POST", body: JSON.stringify({ username, password, role, modules }) })).user;
+export async function createUser(username: string, password: string, role: WorkbenchRole, modules: WorkbenchModule[], volcanoCostAccess?: VolcanoCostAccess): Promise<WorkbenchUser> {
+  return (await request("/admin/users", { method: "POST", body: JSON.stringify({ username, password, role, modules, volcanoCostAccess }) })).user;
+}
+
+export async function setCostAccess(accountId:string, access:VolcanoCostAccess, actor:string): Promise<WorkbenchUser> {
+  return (await request(`/admin/users/${encodeURIComponent(accountId)}/volcano-cost-access`, {
+    method:"PATCH", headers:{"X-Workbench-Account":actor}, body:JSON.stringify({access}),
+  })).user;
 }
 
 export async function deleteUser(username: string) {

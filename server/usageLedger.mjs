@@ -411,6 +411,12 @@ export class UsageLedger {
 
   list() { return clone(this.state.entries); }
   get(taskId) { const entry = this.state.entries.find((item) => item.taskId === taskId); return entry ? clone(entry) : null; }
+  videoEntries(accountId) {
+    return this.state.entries.filter(entry => entry.provider === "volcano-official" &&
+      (!accountId || entry.accountId === accountId)).map(({taskId,accountId,owner,provider,modelId,providerTokens,status,createdAt}) =>
+      ({taskId,accountId,owner,provider,modelId,providerTokens,status,createdAt}));
+  }
+
   snapshot() { return clone(this.state); }
   pendingCount() { return this.state.entries.filter((entry) => entry.billingSync.status !== "complete" && entry.predictionIds?.length).length; }
 }

@@ -28,6 +28,8 @@ import { envKeyForImage2Model, image2EndpointFor } from "./server/image2Models.m
 import { isKlingImageRequest, klingImageModelInfo, klingImagePayloadFor, normalizeKlingImageInput, requiresDedicatedKlingImageKey, validateKlingImageInput } from "./server/klingImageModels.mjs";
 import { cutoutEndpointFor, cutoutEnvKey, cutoutPayloadFor, isCutoutRequest, normalizeCutoutInput, validateCutoutInput } from "./server/cutoutModels.mjs";
 import { UsageLedger } from "./server/usageLedger.mjs";
+import { costAccess, costAccessLevels, costScopeAllowed, volcanoReport } from "./server/volcanoCosts.mjs";
+import { deductionsConfigured, readDeductions } from "./server/momaDeductions.mjs";
 import { UsageSynchronizer } from "./server/usageSynchronizer.mjs";
 import { normalizeUsageModule, normalizeUsageRange, summarizeUsage } from "./server/usageStats.mjs";
 import { usageResponse } from "./server/usageApi.mjs";
@@ -258,7 +260,7 @@ function currentUser(req) {
     const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (!session?.username || !session?.role || Number(session.exp) < Date.now() / 1000) return null;
     const user = resolveSessionUser(session, usersStore().users);
-    return user ? { username: user.username, accountId: user.accountId, role: user.role, modules: modulesForUser(user), volcanoVideoEnabled: canUseVolcanoVideo(user) } : null;
+    return user ? { username: user.username, accountId: user.accountId, role: user.role, modules: modulesForUser(user), volcanoVideoEnabled: canUseVolcanoVideo(user), volcanoCostAccess:costAccess(user) } : null;
   } catch {
     return null;
   }
@@ -275,7 +277,7 @@ function clearSessionCookie(req) {
 }
 
 function publicUser(user) {
-  return { username: user.username, accountId: user.accountId, role: user.role, modules: modulesForUser(user), volcanoVideoEnabled: canUseVolcanoVideo(user), createdAt: user.createdAt, lastLoginAt: user.lastLoginAt || null };
+  return { username: user.username, accountId: user.accountId, role: user.role, modules: modulesForUser(user), volcanoVideoEnabled: canUseVolcanoVideo(user), volcanoCostAccess:costAccess(user), createdAt: user.createdAt, lastLoginAt: user.lastLoginAt || null };
 }
 
 function migrateStoredAccountIds() {
@@ -2747,6 +2749,10 @@ async function handleCreateUser(req, res) {
     const modules = body?.modules ?? [];
     if (!validateModuleSelection(modules)) return sendJson(res, 400, { message: "请选择有效的模块。" });
     const user = { username, accountId: randomBytes(16).toString("hex"), passwordHash: hashPassword(password), role, modules, volcanoVideoEnabled: role === "admin" || modules.includes("official-video"), createdAt: new Date().toISOString(), lastLoginAt: null };
+    if (role !== "admin" && modules.includes("official-video") && body.volcanoCostAccess !== undefined) {
+      if (!costAccessLevels.includes(body.volcanoCostAccess)) return sendJson(res, 400, {message:"费用权限无效。"});
+      user.volcanoCostAccess = body.volcanoCostAccess;
+    }
     store.users.push(user);
     writeUsersStore(store);
     sendJson(res, 201, { user: publicUser(user) });
@@ -2800,6 +2806,7 @@ async function handleVolcanoVideoAccessUpdate(req, res) {
       return;
     }
     const updated = withVolcanoVideoAccess(target, body.enabled);
+    if (!body.enabled) delete updated.volcanoCostAccess;
     store.users = store.users.map((user) => user.username === target.username ? updated : user);
     writeUsersStore(store);
     sendJson(res, 200, { user: publicUser(updated) });
@@ -2819,12 +2826,67 @@ async function handleModuleAccessUpdate(req, res) {
     if (!target) return sendJson(res, 404, { message: "用户不存在。" });
     if (target.role === "admin") return sendJson(res, 409, { message: "管理员默认拥有所有模块权限。" });
     const updated = { ...target, modules: body.modules, volcanoVideoEnabled: body.modules.includes("official-video") };
+    if (!updated.volcanoVideoEnabled) delete updated.volcanoCostAccess;
     store.users = store.users.map((user) => user.username === username ? updated : user);
     writeUsersStore(store);
     sendJson(res, 200, { user: publicUser(updated) });
   } catch {
     sendJson(res, 400, { message: "无法更新模块权限。" });
   }
+}
+
+async function updateCostAccess(req, res, accountId) {
+  if (!requireAdmin(req,res)) return;
+  try {
+    const {access} = await readJsonBody(req);
+    if (!costAccessLevels.includes(access)) return sendJson(res,400,{message:"费用权限无效。"});
+    const store=usersStore();
+    const user=store.users.find(item=>item.accountId===accountId);
+    if (!user) return sendJson(res,404,{message:"账号不存在。"});
+    if (user.role!=="user" || !canUseVolcanoVideo(user)) return sendJson(res,409,{message:"仅可配置已开通火山视频的普通账号。"});
+    user.volcanoCostAccess=access;
+    writeUsersStore(store);
+    sendJson(res,200,{user:publicUser(user)});
+  } catch {
+    sendJson(res,400,{message:"无法保存火山费用权限。"});
+  }
+}
+
+function handleVolcanoCosts(req,res) {
+  const actor=requireVolcanoVideoUser(req,res);
+  if (!actor) return;
+  res.setHeader("Cache-Control","private, no-store");
+  const query=new URL(req.url,"http://localhost").searchParams;
+  const scope=query.get("scope") ?? "self";
+  if (!costScopeAllowed(actor,scope)) return sendJson(res,403,{message:"没有此范围的费用查看权限。"});
+  try {
+    const report=volcanoReport({
+      actor,scope,month:query.get("month") ?? undefined,
+      users:scope==="team" ? usersStore().users : [actor],
+      entries:usageLedger.videoEntries(scope==="self" ? actor.accountId : null),
+      getTask:id=>taskStore.get(id),
+    });
+    if (actor.role==="admin") report.deductionsConfigured=deductionsConfigured();
+    sendJson(res,200,{report});
+  } catch {
+    sendJson(res,400,{message:"暂时无法统计火山费用，请检查查询月份。"});
+  }
+}
+
+let checkingDeductions=false;
+async function reconcileVolcanoCosts(req,res) {
+  if (!requireAdmin(req,res)) return;
+  res.setHeader("Cache-Control","private, no-store");
+  if (!deductionsConfigured()) return sendJson(res,503,{message:"服务器未配置移动云 OpenAPI 凭据。"});
+  if (checkingDeductions) return sendJson(res,409,{message:"正在核对资源包，请稍后再试。"});
+  checkingDeductions=true;
+  try {
+    const {month,model}=await readJsonBody(req);
+    const result=await readDeductions({month,model,tasks:taskStore.list()});
+    sendJson(res,200,{result});
+  } catch {
+    sendJson(res,502,{message:"未能获取完整扣减记录，请检查月份、模型和移动云 OpenAPI 权限。"});
+  } finally { checkingDeductions=false; }
 }
 
 function currentUsageSummary(range = null, module = "all") {
@@ -3191,6 +3253,19 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
+  const costUpdate=req.url?.match(/^\/admin\/users\/([a-zA-Z0-9_-]+)\/volcano-cost-access$/);
+  if (costUpdate && req.method==="PATCH") {
+    void updateCostAccess(req,res,costUpdate[1]);
+    return;
+  }
+  if (req.url?.match(/^\/workbench\/volcano-video\/costs(?:\?[^#]*)?$/) && req.method==="GET") {
+    handleVolcanoCosts(req,res);
+    return;
+  }
+  if (req.url==="/workbench/volcano-video/costs/reconcile" && req.method==="POST") {
+    void reconcileVolcanoCosts(req,res);
+    return;
+  }
   if (req.url?.startsWith("/admin/usage?") && req.method === "GET") {
     handleUsageGet(req, res);
     return;

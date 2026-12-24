@@ -1,6 +1,7 @@
 import { FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
 import { listVideoReferences, uploadVideoReference as uploadVideoReferenceAsset, type LibraryAsset } from "./lib/assetApi";
+import { PersonalCosts } from "./VolcanoCosts";
 import { VideoCanvasWorkspace } from "./VideoCanvasWorkspace";
 import {
   cancelVolcanoVideoTask,
@@ -89,13 +90,13 @@ function canRetryOrResume(task: VolcanoVideoTask) {
     || (!task.submissionUncertain && !task.missingReferences && task.retryable !== false));
 }
 
-type WorkspaceProps = { draftScope: string; adminUsage?: ReactNode; onManageKeys?: () => void };
+type WorkspaceProps = { draftScope: string; onShowCosts?:()=>void; adminUsage?: ReactNode; onManageKeys?: () => void };
 
 export function VolcanoVideoWorkspace(props: WorkspaceProps) {
   return <AccountWorkspace key={props.draftScope} {...props} />;
 }
 
-function AccountWorkspace({ draftScope, adminUsage, onManageKeys }: WorkspaceProps) {
+function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }: WorkspaceProps) {
   const [capabilities, setCapabilities] = useState<VolcanoVideoCapabilities | null>(null);
   const [tasks, setTasks] = useState<VolcanoVideoTask[]>([]);
   const { state, update, storageError, retryStorage, active } = useVideoDraftStorage(draftScope);
@@ -513,6 +514,9 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys }: WorkspacePro
     {view === "usage" && adminUsage}
 
     <div className="volcano-video-create" hidden={view !== "create"}>
+      {onShowCosts && view==="create" && <PersonalCosts actor={draftScope} open={onShowCosts}
+        revision={tasks.filter(task=>task.status==="done" || task.status==="error").map(task=>task.id+task.updatedAt).join(",")}/>}
+
     {error && <div className="volcano-video-alert" role="alert"><AlertTriangle size={17} />{error}</div>}
     {!loading && capabilities && !capabilities.configured && <div className="volcano-video-setup" role="status">
       <AlertTriangle size={18} /><span>{capabilities.configurationMessage || "请联系管理员配置火山视频密钥。"}</span>

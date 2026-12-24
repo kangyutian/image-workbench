@@ -3,6 +3,9 @@ import "./volcanoAccountKey.css";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { BarChart3, Image, Loader2, LogOut, Plus, RefreshCw, ShieldCheck, ShieldOff, Trash2, Users, X } from "lucide-react";
 import App from "./App";
+import { Wallet } from "lucide-react";
+import { AccountFigures, canSeeCosts, CostPermission, useCosts, VolcanoCosts } from "./VolcanoCosts";
+import { setCostAccess, type VolcanoCostAccess } from "./authApi";
 import { createUser, deleteUser, getCurrentUser, getUsageSummary, listUsers, setUserModules, signIn, signOut, syncUsage, type UsageAccountSummary, type UsageModuleFilter, type UsageSummary, type WorkbenchModule, type WorkbenchRole, type WorkbenchUser } from "./authApi";
 
 const MODULE_OPTIONS: Array<{ id: WorkbenchModule; label: string }> = [
@@ -11,7 +14,7 @@ const MODULE_OPTIONS: Array<{ id: WorkbenchModule; label: string }> = [
   { id: "remix", label: "视频再生" }, { id: "assets", label: "素材库" },
 ];
 
-type View = "workbench" | "users" | "usage";
+type View = "workbench" | "users" | "usage" | "costs" | "personal";
 
 function LoginScreen({ onSignedIn }: { onSignedIn: (user: WorkbenchUser) => void }) {
   const [username, setUsername] = useState("");
@@ -51,6 +54,8 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<WorkbenchRole>("user");
   const [saving, setSaving] = useState(false);
+  const [newCostAccess, setNewCostAccess] = useState<VolcanoCostAccess>("self");
+  const costs = useCosts(currentUser.accountId,"team");
   const [modules, setModules] = useState<WorkbenchModule[]>([]);
   const [accessSaving, setAccessSaving] = useState("");
 
@@ -63,7 +68,9 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
   async function addUser(event: FormEvent) {
     event.preventDefault(); setSaving(true); setError("");
     try {
-      await createUser(username, password, role, modules);
+      await createUser(username, password, role, modules, newCostAccess);
+      setNewCostAccess("self");
+      costs.refresh();
       setModules([]);
       setUsername(""); setPassword(""); setRole("user"); setShowCreate(false);
       await refresh();
@@ -77,12 +84,21 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
     setAccessSaving(user.username); setError("");
     const current = user.modules || [];
     const next = current.includes(module) ? current.filter(item => item !== module) : [...current, module];
-    try { await setUserModules(user.username, next); await refresh(); }
+    try { await setUserModules(user.username, next); await refresh(); costs.refresh(); }
     catch (cause) { setError(cause instanceof Error ? cause.message : "无法更新模块权限。"); }
+    finally { setAccessSaving(""); }
+  }
+  async function changeCostAccess(user:WorkbenchUser, access:VolcanoCostAccess) {
+    setAccessSaving(user.username); setError("");
+    try {
+      const updated=await setCostAccess(user.accountId,access,currentUser.accountId);
+      setUsers(list=>list.map(u=>u.accountId===user.accountId ? {...u,volcanoCostAccess:updated.volcanoCostAccess} : u));
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "权限保存失败。"); }
     finally { setAccessSaving(""); }
   }
   const isActive = (user: WorkbenchUser) => user.lastLoginAt && Date.now() - Date.parse(user.lastLoginAt) < 30*86400000;
   const activeUsers = users.filter(isActive).length;
+  const totalsById = new Map(costs.report?.accounts.map(a=>[a.accountId,a]));
 
   return <section className="user-admin" aria-label="用户管理">
     <header className="user-admin-header"><div><p className="eyebrow">Access control</p><h1>用户管理</h1><p>管理工作台用户账号、角色与访问权限。</p></div><div className="admin-only"><ShieldCheck size={17} />仅管理员可操作</div></header>
@@ -91,13 +107,23 @@ function UserManagement({ currentUser }: { currentUser: WorkbenchUser }) {
     <section className="user-table-wrap">
       <div className="user-table" role="table"><div className="user-row user-table-head" role="row"><span>用户名</span><span>角色</span><span>创建时间</span><span>最近登录</span><span>状态</span><span>模块权限</span><span>火山视频 Key / 操作</span></div>
       {loading ? <div className="user-loading"><Loader2 className="spin" size={20} />正在加载用户</div> : users.map((user) => <div className="user-row" role="row" key={user.username}>
-        <strong>{user.username}</strong><span>{user.role === "admin" ? "管理员" : "普通用户"}</span><span>{formatDate(user.createdAt)}</span><span>{user.lastLoginAt ? formatDate(user.lastLoginAt) : "尚未登录"}</span><span>{isActive(user) ? <><i className="status-dot" />活跃</> : user.lastLoginAt ? "近期未登录" : "未登录"}</span><span>{user.role === "admin" ? <small className="admin-default-access">全部模块</small> : <details><summary>配置模块（{(user.modules || []).length}）</summary>{MODULE_OPTIONS.map(option => <label key={option.id} style={{ display: "flex", gap: 6, padding: "4px 0", whiteSpace: "nowrap" }}><input type="checkbox" checked={(user.modules || []).includes(option.id)} disabled={accessSaving === user.username} onChange={() => void toggleModule(user, option.id)} />{option.label}</label>)}</details>}</span><span className="user-row-actions"><VolcanoAccountKeyAction user={user} users={users} refresh={refresh} />{user.username !== currentUser.username && <button className="icon-danger" title={`删除 ${user.username}`} onClick={() => void removeUser(user)}><Trash2 size={17} /></button>}</span>
+        <strong>{user.username}</strong><span>{user.role === "admin" ? "管理员" : "普通用户"}</span><span>{formatDate(user.createdAt)}</span><span>{user.lastLoginAt ? formatDate(user.lastLoginAt) : "尚未登录"}</span><span>{isActive(user) ? <><i className="status-dot" />活跃</> : user.lastLoginAt ? "近期未登录" : "未登录"}</span><span>{user.role === "admin" ? <small className="admin-default-access">全部模块</small> : <details><summary>配置模块（{(user.modules || []).length}）</summary>{MODULE_OPTIONS.map(option => <label key={option.id} style={{ display: "flex", gap: 6, padding: "4px 0", whiteSpace: "nowrap" }}><input type="checkbox" checked={(user.modules || []).includes(option.id)} disabled={accessSaving === user.username} onChange={() => void toggleModule(user, option.id)} />{option.label}</label>)}</details>}
+          {user.role==="user" && user.modules?.includes("official-video") &&
+            <CostPermission value={user.volcanoCostAccess??"self"} label={user.username} disabled={!!accessSaving}
+              onChange={access=>void changeCostAccess(user,access)}/>}
+        </span><span className="user-row-actions"><VolcanoAccountKeyAction user={user} users={users} refresh={refresh} />{user.username !== currentUser.username && <button className="icon-danger" title={`删除 ${user.username}`} onClick={() => void removeUser(user)}><Trash2 size={17} /></button>}</span>
+        {totalsById.has(user.accountId) && <div className="cost-user-line" aria-label={user.username+" 火山费用"}>
+          <strong>火山视频</strong><AccountFigures row={totalsById.get(user.accountId)!}/>
+        </div>}
       </div>)}</div>
+      {costs.error && <p role="alert">{costs.error}</p>}
+      <p className="cost-user-hint">火山费用按北京时间统计。全团队权限可查看所有火山账号的用量与预估金额。* 仅汇总可估算的金额，详见火山费用。</p>
     </section>
     {showCreate && <div className="modal-backdrop" role="presentation"><form className="user-dialog" role="dialog" aria-label="新增用户" aria-modal="true" onSubmit={addUser}><header><div><p className="eyebrow">New user</p><h2>新增用户</h2></div><button type="button" className="icon-button" title="关闭" onClick={() => setShowCreate(false)}><X size={19} /></button></header><label className="field"><span>用户名</span><input value={username} onChange={(event) => setUsername(event.target.value)} pattern="[A-Za-z0-9_.-]{3,48}" required /></label><label className="field"><span>初始密码</span><input type="password" value={password} onChange={(event) => setPassword(event.target.value)} minLength={10} required /></label><label className="field"><span>角色</span><select value={role} onChange={(event) => setRole(event.target.value as WorkbenchRole)}><option value="user">普通用户</option><option value="admin">管理员</option></select></label>
       {role === "user" && <fieldset className="module-selection"><legend>允许使用的模块</legend>
         {MODULE_OPTIONS.map(option => <label key={option.id}><input type="checkbox" checked={modules.includes(option.id)}
-          onChange={event=>setModules(event.target.checked ? [...modules,option.id] : modules.filter(id=>id!==option.id))} />{option.label}</label>)}
+          onChange={event=>{setModules(event.target.checked ? [...modules,option.id] : modules.filter(id=>id!==option.id)); if(option.id==="official-video") setNewCostAccess("self");}} />{option.label}</label>)}
+        {modules.includes("official-video") && <CostPermission value={newCostAccess} onChange={setNewCostAccess} label="新账号"/>}
         <small>未勾选时仅可登录。火山视频需另外绑定 Key。</small>
       </fieldset>}
       {error && <p className="inline-error" role="alert">{error}</p>}<footer><button type="button" className="secondary-button" onClick={() => setShowCreate(false)}>取消</button><button className="create-user-button" disabled={saving}>{saving ? "创建中" : "创建用户"}</button></footer></form></div>}
@@ -304,10 +330,30 @@ export default function AuthenticatedApp() {
   useEffect(() => { if (help) helpDialog.current?.showModal(); }, [help]);
   const [view, setView] = useState<View>("workbench");
   useEffect(() => { void getCurrentUser().then(setUser).catch(() => setUser(null)).finally(() => setReady(true)); }, []);
+  useEffect(()=>{
+    if (!user || user.role==="admin" || !user.modules?.includes("official-video")) return;
+    const current=user;
+    const check=async()=>{
+      if (document.hidden) return;
+      const fresh=await getCurrentUser().catch(()=>null);
+      if (fresh && fresh.accountId===current.accountId && fresh.volcanoCostAccess!==current.volcanoCostAccess) {
+        setUser(previous=>previous?.accountId===fresh.accountId ? fresh : previous);
+        setView(v=>!canSeeCosts(fresh) && (v==="costs" || v==="personal") ? "workbench" : v);
+      }
+    };
+    const timer=window.setInterval(check,60_000);
+    document.addEventListener("visibilitychange",check);
+    return ()=>{clearInterval(timer);document.removeEventListener("visibilitychange",check);};
+  },[user]);
   if (!ready) return <main className="boot-screen"><Loader2 className="spin" size={26} /></main>;
   if (!user) return <LoginScreen onSignedIn={setUser} />;
   async function logout() { await signOut(); setUser(null); setView("workbench"); }
-  return <div className="protected-shell"><aside className="app-sidebar"><div className="brand"><span className="brand-mark"><Image size={22} /></span><span>image ai -- ice</span></div><nav><button className={view === "workbench" ? "active" : ""} onClick={() => setView("workbench")}><Image size={19} />工作台</button>{user.role === "admin" && <div className="sidebar-admin-group"><span>管理员</span><button className={view === "users" ? "active" : ""} onClick={() => setView("users")}><Users size={19} />用户管理</button><button className={view === "usage" ? "active" : ""} onClick={() => setView("usage")}><BarChart3 size={19} />用量统计</button></div>}</nav><div className="sidebar-footer-links"><button type="button" onClick={() => setHelp("guide")}>帮助中心</button><button type="button" onClick={() => setHelp("feedback")}>反馈建议</button></div><div className="sidebar-account"><span><span className="account-avatar">{user.username[0]?.toUpperCase()}</span><span><strong>{user.username}</strong><small>{user.role === "admin" ? "管理员" : "普通用户"}</small></span></span><button title="退出登录" onClick={() => void logout()}><LogOut size={18} /></button></div></aside><main className="protected-content">{view === "users" && user.role === "admin" ? <UserManagement currentUser={user} /> : view === "usage" && user.role === "admin" ? <UsageManagement /> : <App user={user} onGuide={()=>setHelp("guide")} onManageKeys={user.role === "admin" ? ()=>setView("users") : undefined} volcanoUsage={user.role === "admin" ? <UsageManagement volcanoOnly /> : undefined} />}</main>
+  const showCosts=(view==="costs" || view==="personal") && canSeeCosts(user);
+  return <div className="protected-shell"><aside className="app-sidebar"><div className="brand"><span className="brand-mark"><Image size={22} /></span><span>image ai -- ice</span></div><nav><button className={view === "workbench" ? "active" : ""} onClick={() => setView("workbench")}><Image size={19} />工作台</button>
+      {canSeeCosts(user) && <button className={showCosts ? "active" : ""} onClick={()=>setView("costs")}><Wallet size={19}/>火山费用</button>}
+      {user.role === "admin" && <div className="sidebar-admin-group"><span>管理员</span><button className={view === "users" ? "active" : ""} onClick={() => setView("users")}><Users size={19} />用户管理</button><button className={view === "usage" ? "active" : ""} onClick={() => setView("usage")}><BarChart3 size={19} />用量统计</button></div>}</nav><div className="sidebar-footer-links"><button type="button" onClick={() => setHelp("guide")}>帮助中心</button><button type="button" onClick={() => setHelp("feedback")}>反馈建议</button></div><div className="sidebar-account"><span><span className="account-avatar">{user.username[0]?.toUpperCase()}</span><span><strong>{user.username}</strong><small>{user.role === "admin" ? "管理员" : "普通用户"}</small></span></span><button title="退出登录" onClick={() => void logout()}><LogOut size={18} /></button></div></aside><main className="protected-content">{view === "users" && user.role === "admin" ? <UserManagement currentUser={user} /> : view === "usage" && user.role === "admin" ? <UsageManagement /> : <>
+      {showCosts && <VolcanoCosts key={user.accountId+user.volcanoCostAccess+view} user={user} personal={view==="personal"}/>}
+      <div hidden={!!showCosts}><App user={user} onShowCosts={canSeeCosts(user)?()=>setView("personal"):undefined} onGuide={()=>setHelp("guide")} onManageKeys={user.role === "admin" ? ()=>setView("users") : undefined} volcanoUsage={user.role === "admin" ? <UsageManagement volcanoOnly /> : undefined} /></div></>}</main>
     {help && <dialog className="user-dialog help-dialog" aria-labelledby="help-title" ref={helpDialog} onClose={()=>setHelp(null)}>
       <header><h2 id="help-title">{help === "guide" ? "工作台使用指南" : "反馈建议"}</h2>
         <button className="icon-button" aria-label="关闭" onClick={()=>helpDialog.current?.close()}><X size={18} /></button></header>
