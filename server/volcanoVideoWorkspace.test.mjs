@@ -55,6 +55,10 @@ async function setup(t, options = {}) {
     if (path.endsWith("/capabilities")) return reply({ capabilities: {
       configured: true, models: [model], provider: "cme", ratios: ["9:16", "16:9"], ...options.capabilities,
     } });
+    if (path.endsWith("/gallery")) {
+      options.galleryAccounts?.push(req.headers()["x-workbench-account"]);
+      return reply({ videos: options.videos || [] });
+    }
     if (path.endsWith("/templates")) return reply({ templates: [] });
     if (path.endsWith("/references")) return reply({ assets });
     if (path.endsWith("/canvases")) return reply({ canvases: [] });
@@ -94,11 +98,38 @@ async function setup(t, options = {}) {
   return { page, posts, lookups, stages, actions, prompt, button, upload, expectPrompt };
 }
 
+browserTest("the separate team gallery labels and filters videos without adding them to personal tasks", async t => {
+  const videos=Array.from({length:14},(_,i)=>({id:"team-"+i,username:i%2?"alpha":"beta",createdAt:task.createdAt}));
+  const galleryAccounts=[];
+  const {page,button}=await setup(t,{capabilities:{teamGallery:true},videos,galleryAccounts,
+    tasks:[{...task,status:"done",results:[{url:"/mine.mp4"}]}]});
+  await button("查看团队成片").click();
+  const gallery=page.getByRole("region",{name:"团队成片"});
+  await gallery.locator("figure").first().waitFor();
+  assert.equal(await gallery.locator("figure").count(),12);
+  assert.equal(await page.locator(".volcano-video-task").count(),1);
+  assert.match(await page.locator(".volcano-video-task figcaption").innerText(),/tester/);
+  await button("加载更多成片").click();
+  assert.equal(await gallery.locator("figure").count(),14);
+  await gallery.getByLabel("筛选生成账号").selectOption("alpha");
+  const captions=await gallery.locator("figcaption").allTextContents();
+  assert.equal(captions.length,7);
+  assert.ok(captions.every(text=>text.includes("alpha") && !text.includes("beta")));
+  await gallery.locator("figure button").first().click();
+  const player=page.getByRole("dialog").locator("video");
+  await player.waitFor();
+  assert.match(await player.getAttribute("src"),/\/gallery\/team-1\/media$/);
+  await page.keyboard.press("Escape");
+  await player.waitFor({state:"detached"});
+  assert.ok(galleryAccounts.length && galleryAccounts.every(id=>id==="account-A"));
+});
+
 browserTest("both history and canvas pin task reads to the displayed account", async t=>{
   const historyAccounts=[];
   const {page,button}=await setup(t,{historyAccounts});
   await page.getByText("还没有官方视频任务").waitFor();
   await page.getByText("tester",{exact:true}).waitFor();
+  assert.equal(await button("查看团队成片").count(),0);
   for (const target of [page.getByTitle("刷新任务",{exact:true}),button("视频画布")]) {
     const previous = historyAccounts.length;
     await Promise.all([page.waitForResponse(r=>r.url().endsWith("/tasks")),target.click()]);

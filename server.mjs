@@ -64,6 +64,7 @@ import { runVolcanoVideoTask } from "./server/volcanoVideoWorker.mjs";
 import { blocksBindingChange, createVolcanoBindings } from "./server/volcanoVideoCredentials.mjs";
 import { createVolcanoAccountKeyStore } from "./server/volcanoVideoAccountKeys.mjs";
 import { createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
+import { createVideoGallery, galleryPoster } from "./server/volcanoVideoGallery.mjs";
 import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } from "./server/assetLibrary.mjs";
 import { createSignedAssetUrl, verifySignedAssetToken } from "./server/assetAccess.mjs";
 import { VideoTemplateStore } from "./server/videoTemplates.mjs";
@@ -2089,6 +2090,7 @@ const volcanoBindings = createVolcanoBindings({
   keys: volcanoAccountKeyStore, busy: busyVideoAccount,
 });
 volcanoBindings.migrate();
+const videoGallery = createVideoGallery({root: volcanoVideoResultsRoot, taskStore, getUsers: () => usersStore().users});
 
 function isCmeVolcanoCredential(credential) {
   return credential?.provider === "cme";
@@ -2130,6 +2132,7 @@ function handleVolcanoVideoCapabilities(req, res) {
   sendJson(res, 200, {
     capabilities: {
       provider,
+      teamGallery: true,
       configured: !configurationMessage,
       configurationMessage,
       models: Object.entries(models).filter(([, model]) => Boolean(model.apiModelId)).map(([id, model]) => ({ id, label: model.label, minDuration: model.minDuration, maxDuration: model.maxDuration, maxImages: model.maxImages, maxVideos: model.maxVideos, maxAudios: model.maxAudios, maxReferenceVideoDuration: model.maxReferenceVideoDuration, maxTotalReferenceVideoDuration: model.maxTotalReferenceVideoDuration, resolutions: model.resolutions })),
@@ -2295,7 +2298,26 @@ function handleVolcanoVideoMedia(req, res, owner) {
   const task = taskStore.get(id);
   if (!isVolcanoVideoTask(task) || !ownsTask(task, owner) || task.status !== "done") return sendJson(res, 404, { message: "视频结果不存在。" });
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) return sendJson(res, 404, { message: "视频结果不存在。" });
-  const path = join(volcanoVideoResultsRoot, `${id}.mp4`);
+  streamVolcanoVideo(req, res, join(volcanoVideoResultsRoot, `${id}.mp4`));
+}
+
+async function handleVideoGallery(req, res, id, resource) {
+  const viewer = requireVolcanoVideoUser(req, res);
+  if (!viewer) return;
+  try {
+    if (!id) return sendJson(res, 200, {videos: videoGallery.list(viewer)});
+    const entry = videoGallery.get(viewer, id);
+    if (!entry) return sendJson(res, 404, {message: "视频不存在或已过期。"});
+    if (resource === "media") return streamVolcanoVideo(req, res, entry.path);
+    const bytes = await galleryPoster(entry);
+    res.writeHead(200, {"Content-Type":"image/jpeg", "Content-Length":bytes.length, "X-Content-Type-Options":"nosniff"});
+    res.end(bytes);
+  } catch {
+    sendJson(res, 503, {message: "暂时无法加载团队成片，请稍后刷新。"});
+  }
+}
+
+function streamVolcanoVideo(req, res, path) {
   try {
     const size = statSync(path).size;
     const range = req.headers.range;
@@ -2331,7 +2353,10 @@ function handleVolcanoVideoMedia(req, res, owner) {
       "cache-control": "private, no-store",
       "x-content-type-options": "nosniff",
     });
-    createReadStream(path, { start, end }).pipe(res);
+    const stream = createReadStream(path, { start, end });
+    stream.on("error", () => res.destroy());
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
   } catch {
     sendJson(res, 404, { message: "视频结果不存在或已过期。" });
   }
@@ -3492,6 +3517,12 @@ const httpServer = createServer((req, res) => {
       return sendJson(res,409,{message:"该提交编号已用于另一组参数。"});
     }
     return task ? sendJson(res, 200, { task: publicVideoTask(task, user) }) : sendJson(res, 404, { message: "尚未找到这笔提交。" });
+  }
+
+  const gallery = req.url?.match(/^\/workbench\/volcano-video\/gallery(?:\/([A-Za-z0-9_-]{1,100})\/(media|poster))?(?:\?[^#]*)?$/);
+  if (gallery && req.method === "GET") {
+    void handleVideoGallery(req, res, gallery[1], gallery[2]);
+    return;
   }
 
   if (req.url === "/workbench/volcano-video/tasks" && req.method === "GET") {

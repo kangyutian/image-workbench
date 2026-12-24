@@ -11,7 +11,7 @@ import ffmpegPath from "ffmpeg-static";
 import ffprobeStatic from "ffprobe-static";
 
 const MAX_REDIRECTS = 3;
-const RESULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const RESULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const execFileAsync = promisify(execFile);
 const ffprobePath = ffprobeStatic?.path;
 

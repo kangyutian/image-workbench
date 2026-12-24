@@ -9,9 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-test("team cost access and administrator role do not share Seedance task lists, details or media", {timeout:20000}, async t=>{
+test("Seedance gallery shares finished videos separately and keeps original tasks and media routes private", {timeout:30000}, async t=>{
   const root=mkdtempSync(join(tmpdir(),"video-accounts-"));
   const endpoint="/workbench/volcano-video/tasks";
+  const gallery="/workbench/volcano-video/gallery";
   const password=randomUUID(), salt=randomUUID();
   const passwordHash=salt+":"+scryptSync(password,salt,64).toString("hex");
   const users=["admin","team","member"].map(username=>({
@@ -45,6 +46,8 @@ test("team cost access and administrator role do not share Seedance task lists, 
   });
   await Promise.race([once(server.stdout,"data"),once(server,"exit").then(()=>assert.fail("server failed to start"))]);
   const base="http://127.0.0.1:"+port;
+  assert.equal((await fetch(base+gallery)).status,401);
+  let adminCookie;
   for (const [i,user] of users.entries()) {
     const login=await fetch(base+"/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({username:user.username,password})});
@@ -55,6 +58,16 @@ test("team cost access and administrator role do not share Seedance task lists, 
     assert.match(response.headers.get("cache-control")||"",/private, no-store/);
     assert.match((await read("/auth/me")).headers.get("cache-control")||"",/no-store/);
     const list=await response.json();
+    if (user.role==="admin") adminCookie=cookie;
+    const {capabilities}=await (await read("/workbench/volcano-video/capabilities")).json();
+    assert.equal(capabilities.teamGallery,true);
+    const teamResponse=await read(gallery,{"X-Workbench-Account":user.accountId});
+    assert.equal(teamResponse.status,200);
+    assert.match(teamResponse.headers.get("cache-control"),/private, no-store/);
+    assert.equal((await read(gallery,{"X-Workbench-Account":users[(i+1)%users.length].accountId})).status,412);
+    const {videos}=await teamResponse.json();
+    assert.deepEqual(videos.sort((a,b)=>a.id.localeCompare(b.id)),
+      tasks.filter(task=>task.accountId!==user.accountId).map(({id,owner,createdAt})=>({id,username:owner,createdAt})));
     assert.deepEqual(list.tasks.map(t=>t.id),[tasks[i].id]);
     for (const [j,task] of tasks.entries()) {
       const detail=await read(endpoint+"/"+task.id);
@@ -62,7 +75,21 @@ test("team cost access and administrator role do not share Seedance task lists, 
       assert.equal(detail.status,i===j?200:404);
       assert.equal(media.status,i===j?206:404);
       if(i===j)assert.equal(await media.text(),"test-"+i);
+      const shared=await read(gallery+"/"+task.id+"/media",{Range:"bytes=0-5"});
+      assert.equal(shared.status,i===j?404:206);
+      if(shared.status===206) assert.equal(await shared.text(),"test-"+j);
+      if(i===j) assert.equal((await read(gallery+"/"+task.id+"/poster")).status,404);
     }
     assert.equal((await read(endpoint,{"X-Workbench-Account":users[(i+1)%users.length].accountId})).status,412);
+    if(user.username==="member") {
+      const update=modules=>fetch(base+"/admin/users/member/modules",{method:"PATCH",
+        headers:{cookie:adminCookie,"Content-Type":"application/json"},body:JSON.stringify({modules})});
+      assert.equal((await update(["image"])).status,200);
+      for(const path of [gallery, gallery+"/movie-0/media", gallery+"/movie-0/poster"]) {
+        assert.equal((await read(path)).status,403);
+      }
+      assert.equal((await update(["official-video"])).status,200);
+      assert.equal((await read(gallery)).status,200);
+    }
   }
 });

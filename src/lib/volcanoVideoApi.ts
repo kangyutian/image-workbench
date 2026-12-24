@@ -51,6 +51,7 @@ export interface VolcanoVideoTask {
 
 export interface VolcanoVideoCapabilities {
   configured: boolean;
+  teamGallery?: boolean;
   provider?: "cme" | "ark";
   configurationMessage?: string;
   models: Array<{ id: VolcanoVideoModelId; label: string; minDuration: number; maxDuration: number; maxImages: number; maxVideos: number; maxAudios: number; maxReferenceVideoDuration?: number; maxTotalReferenceVideoDuration?: number; resolutions: string[] }>;
@@ -97,6 +98,18 @@ export async function loadVolcanoVideoCapabilities(): Promise<VolcanoVideoCapabi
 export async function loadVolcanoVideoTasks(account: string): Promise<VolcanoVideoTask[]> {
   const body = await request("/workbench/volcano-video/tasks", {headers:scopeHeaders(account)});
   return Array.isArray(body.tasks) ? body.tasks : [];
+}
+
+export type TeamVideo = { id: string; username: string; createdAt: string };
+
+export async function loadTeamVideos(account: string, signal: AbortSignal): Promise<TeamVideo[]> {
+  const body = await request("/workbench/volcano-video/gallery", { headers: scopeHeaders(account), signal });
+  if (!Array.isArray(body.videos)) throw new Error("暂时无法加载团队成片。");
+  return body.videos;
+}
+
+export function teamVideoUrl(id: string, resource: "media" | "poster") {
+  return "/workbench/volcano-video/gallery/" + encodeURIComponent(id) + "/" + resource;
 }
 
 export async function listVideoTemplates(): Promise<VideoTemplate[]> {

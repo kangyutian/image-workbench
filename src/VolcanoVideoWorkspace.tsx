@@ -1,7 +1,8 @@
 import { FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Download, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
+import { AlertTriangle, ArrowDown, Download, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
 import { listVideoReferences, uploadVideoReference as uploadVideoReferenceAsset, type LibraryAsset } from "./lib/assetApi";
 import { formatVideoCost, PersonalCosts } from "./VolcanoCosts";
+import { jumpToVideos, VolcanoTeamGallery } from "./VolcanoTeamGallery";
 import { VideoCanvasWorkspace } from "./VideoCanvasWorkspace";
 import {
   cancelVolcanoVideoTask,
@@ -605,7 +606,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       </div>
       {submissionNotice(editor)}
       <footer className="volcano-video-form-footer">
-        <span>{drafts.length ? `${drafts.length} 个批量草稿` : ""}</span>
+        <span>{drafts.length ? `${drafts.length} 个批量草稿 · ` : ""}{capabilities?.teamGallery && "成片和账号名将对所有已开通火山视频的同事可见。"}</span>
         <div>
           <button className="secondary" type="button" disabled={locked || needsUpload || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
           <button className="primary" type="submit" disabled={locked || !!storageError || !capabilities?.configured || !modelInfo || !hasContent || needsUpload}>
@@ -633,10 +634,12 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       </article>)}
     </section>}
 
-    <section className="volcano-video-history" aria-label="官方视频任务">
+    <section id="my-videos" tabIndex={-1} className="volcano-video-history" aria-label="官方视频任务">
       <header>
         <div><h2>我的任务</h2><span>当前账号 <strong>{username}</strong> · {tasks.length} 个任务{activeTasks ? ` · ${activeTaskCount} 个待完成` : ""} · 视频保留 30 天</span></div>
         <div className="volcano-history-controls">
+          {capabilities?.teamGallery && <button className="secondary video-section-link" type="button"
+            onClick={() => jumpToVideos("team-videos")}><ArrowDown size={15}/>查看团队成片</button>}
           <select aria-label="筛选任务状态" value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value as typeof historyFilter)}>
             <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="error">失败或待恢复</option>
           </select>
@@ -670,10 +673,14 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
               {task.results[0]?.url && <a className="secondary" href={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} download><Download size={15} />下载视频</a>}
             </div>
           </div>
-          {task.results[0]?.url ? <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls preload="metadata" playsInline /> : <div className="volcano-video-output"><Video size={25} /><span>{task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
+          {task.results[0]?.url ? <figure className="my-video-preview">
+            <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls preload="metadata" playsInline />
+            <figcaption>我的成片 · <strong>{username}</strong></figcaption>
+          </figure> : <div className="volcano-video-output"><Video size={25} /><span>{task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
         </article>)}
       </div>}
     </section>
+    {capabilities?.teamGallery && view === "create" && <VolcanoTeamGallery account={draftScope}/>}
     </div>
   </section>;
 }
