@@ -3,6 +3,10 @@ function hasPredictionIds(task) {
 }
 
 export function recoveryAction(task) {
+  if (task?.kind === "video" && task.input?.provider === "volcano-official" && task.status === "error" &&
+      task.providerTaskId && task.providerVideoUrl && ["succeeded","completed"].includes(task.providerStatus) &&
+      task.resumeAvailable && !task.submissionUncertain && !task.downloadRecoveryAttempted &&
+      Date.now() - Date.parse(task.createdAt) < 24 * 3600_000) return "resume-download";
   if (task?.status === "queued") return "enqueue";
   if (task?.status === "running") return hasPredictionIds(task) ? "enqueue" : "requeue";
   if (task?.status === "cancel_requested") return hasPredictionIds(task) ? "enqueue" : "cancel";

@@ -137,6 +137,7 @@ function normalizeState(parsed, startAt) {
       modelId: String(raw.modelId || "unknown"),
       credentialScope: raw.credentialScope || null,
       providerTokens: Math.max(0, Number(raw.providerTokens) || 0),
+      ...(raw.providerSucceeded === true ? { providerSucceeded:true } : {}),
       createdAt: iso(raw.createdAt),
       status: String(raw.status || "queued"),
       resultCount: Math.max(0, Number(raw.resultCount) || 0),
@@ -243,6 +244,8 @@ export class UsageLedger {
       modelId: String(task.kind === "video" ? task.input?.modelId || existing?.modelId || "unknown" : task.input?.nanoModel || existing?.modelId || "unknown"),
       credentialScope: task.input?.credentialScope || existing?.credentialScope || null,
       providerTokens: Math.max(0, Number(task.providerUsage?.total_tokens ?? existing?.providerTokens) || 0),
+      ...(task.input?.provider === "volcano-official" && task.providerTaskId &&
+          ["succeeded","completed"].includes(task.providerStatus) ? { providerSucceeded:true } : {}),
       createdAt,
       status: String(task.status || "queued"),
       resultCount: Array.isArray(task.results) ? task.results.length : Number(existing?.resultCount) || 0,

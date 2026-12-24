@@ -1,7 +1,7 @@
 import { FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Download, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
 import { listVideoReferences, uploadVideoReference as uploadVideoReferenceAsset, type LibraryAsset } from "./lib/assetApi";
-import { PersonalCosts } from "./VolcanoCosts";
+import { formatVideoCost, PersonalCosts } from "./VolcanoCosts";
 import { VideoCanvasWorkspace } from "./VideoCanvasWorkspace";
 import {
   cancelVolcanoVideoTask,
@@ -77,7 +77,11 @@ const RATIO_LABELS: Record<string, string> = {
   "21:9": "21:9 宽银幕",
 };
 
-function statusLabel(status: VolcanoVideoTask["status"]) {
+function statusLabel({status, providerStatus}: VolcanoVideoTask) {
+  if (providerStatus === "succeeded" || providerStatus === "completed") {
+    if (status === "running" || status === "queued") return "已生成 · 保存中";
+    if (status === "error") return "已生成 · 保存失败";
+  }
   return status === "queued" ? "排队中" : status === "running" ? "生成中" : status === "done" ? "已完成" : status === "cancelled" ? "已取消" : "失败";
 }
 
@@ -633,7 +637,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
         <div><h2>任务记录</h2><span>{tasks.length} 个任务{activeTasks ? ` · ${activeTaskCount} 个待完成` : ""} · 视频保留 30 天</span></div>
         <div className="volcano-history-controls">
           <select aria-label="筛选任务状态" value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value as typeof historyFilter)}>
-            <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="error">失败</option>
+            <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="error">失败或待恢复</option>
           </select>
           <button className="icon-button" type="button" title="刷新任务" aria-label="刷新任务" onClick={() => void refreshTasks().catch((cause) => setError(cause instanceof Error ? cause.message : "刷新失败。"))}><RefreshCw size={17} /></button>
         </div>
@@ -641,7 +645,7 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
       {loading ? <div className="volcano-video-empty"><Loader2 className="spin" size={20} />正在载入任务</div> : !visibleTasks.length ? <div className="volcano-video-empty"><Video size={25} /><strong>{!hasLoadedTasks ? "任务记录暂不可用" : tasks.length ? "此状态下暂无任务" : "还没有官方视频任务"}</strong></div> : <div className="volcano-video-task-list">
         {visibleTasks.map((task) => <article className="panel volcano-video-task" key={task.id}>
           <div className="volcano-video-task-info">
-            <div className="volcano-video-task-meta"><span className={`status-pill status-${task.status === "done" ? "done" : task.status === "error" ? "error" : task.status === "cancelled" ? "cancelled" : "running"}`}>{statusLabel(task.status)}</span><strong>{capabilities?.models.find(model => model.id === task.input.model)?.label || task.input.model}</strong><time>{formatDate(task.createdAt)}</time></div>
+            <div className="volcano-video-task-meta"><span className={`status-pill status-${task.status === "done" ? "done" : task.status === "error" ? "error" : task.status === "cancelled" ? "cancelled" : "running"}`}>{statusLabel(task)}</span><strong>{capabilities?.models.find(model => model.id === task.input.model)?.label || task.input.model}</strong><time>{formatDate(task.createdAt)}</time></div>
             <p className="volcano-video-task-prompt">{task.input.prompt}</p>
             {!!task.input.referenceImages?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />参考图片：{task.input.referenceImages.map(image => image.fileName || "已上传").join("、")}</p>}
             {!!task.input.references?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />引用素材：{task.input.references.map(reference => `${reference.type === "image" ? "图片" : reference.type === "video" ? "视频" : "音频"} · ${reference.fileName || "外部链接"}`).join("、")}</p>}
@@ -653,7 +657,9 @@ function AccountWorkspace({ draftScope, adminUsage, onManageKeys, onShowCosts }:
             {task.missingReferences && !task.submissionUncertain && <p className="volcano-video-task-warning">原参考素材已过期或不可访问。{task.resumeAvailable ? "恢复已有结果无需重新上传。" : "请复用提示词和参数并重新上传素材。"}</p>}
             {checkResult?.id === task.id && <p role={checkResult.failed ? "alert" : "status"}>{checkResult.message}</p>}
             {task.warning && <p className="volcano-video-task-warning">{task.warning}</p>}
-            {task.providerUsage?.total_tokens && <small className="volcano-video-usage">本次用量 {task.providerUsage.total_tokens.toLocaleString()} tokens</small>}
+            {!!task.providerUsage?.total_tokens && <small className="volcano-video-usage">本次用量 {task.providerUsage.total_tokens.toLocaleString()} tokens
+              {onShowCosts && task.estimatedMicroCny != null && <> · 预估 {formatVideoCost(task.estimatedMicroCny)}</>}
+            </small>}
             <div className="volcano-video-task-actions">
               {task.status === "done" && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void saveTemplate(task)}>保存为样片</button>}
               {(task.status === "queued" || task.status === "running") && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void cancel(task)}><X size={15} />取消</button>}

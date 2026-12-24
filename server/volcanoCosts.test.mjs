@@ -73,3 +73,46 @@ test("provider completion count determines the estimate, with total kept for usa
   assert.equal(incomplete.tokens,500_000);
   assert.equal(incomplete.microCny,46_000_000);
 });
+
+test("discount applies only to contracted tiers, with images alone priced as no input video",()=>{
+  const quote=(modelId,resolution,video,bps="4125")=>{
+    const ref=task("one",video,resolution);
+    if(!video)ref.input.references.push({type:"image"});
+    return costs.volcanoReport({entries:[entry("a","one",{modelId})],getTask:()=>ref,users,actor:users[0],now,payBps:bps});
+  };
+  for (const [model,res,without,withVideo] of [
+    ["2.0","480p",37.95,23.10],["2.0","720p",37.95,23.10],["2.0","1080p",42.08,25.58],
+    ["2.5","480p",57.75,34.65],["2.5","720p",57.75,34.65],["2.5","1080p",63.53,37.95],
+  ]) {
+    for(const video of [false,true]){
+      const report=quote("doubao-seedance-"+model,res,video);
+      assert.equal(report.payBps,4125);
+      assert.equal(report.totals.today.microCny,Math.round(1e6*(video?withVideo:without)));
+    }
+  }
+  assert.equal(quote("doubao-seedance-2.5","4k",false).totals.today.microCny,62e6);
+  assert.equal(quote("doubao-seedance-2.5-flash","720p",true).totals.today.microCny,56e6);
+  for(const invalid of ["10001","0","0.5","x"])assert.throws(()=>quote("doubao-seedance-2.0","720p",false,invalid));
+});
+test("a confirmed generation awaiting local save counts once, provider rejection and uncertainty do not",()=>{
+  const generated={...task("one",false,"1080p"),providerTaskId:"remote",providerStatus:"succeeded",providerUsage:{completion_tokens:731025}};
+  for(const status of ["running","error","done"]){
+    const report=costs.volcanoReport({entries:[
+      entry("a","one",{status,modelId:"doubao-seedance-2.5",providerTokens:731025}),
+      entry("b","one",{status:"error"}),entry("c","one",{status:"error",providerTokens:0}),
+    ],getTask:id=>id==="a"?generated:id==="b"?{...generated,providerStatus:"failed"}:{...task(),submissionUncertain:true},
+    users,actor:users[0],now,payBps:4125});
+    assert.equal(report.totals.month.success,1);
+    assert.equal(report.totals.month.tokens,731025);
+    assert.equal(report.accounts[0].days[0].microCny,731025*6353/100);
+    assert.equal(report.totals.month.microCny,report.accounts[0].models[0].microCny);
+  }
+});
+
+test("task-level prices honor fee permissions and never break the task list on invalid pricing configuration",()=>{
+  const t={...task(),status:"done",input:{...task().input,modelId:"doubao-seedance-2.0"},providerUsage:{total_tokens:1000}};
+  assert.equal(costs.videoCostForOwner(t,users[0],5000),46000);
+  assert.equal(costs.videoCostForOwner(t,users[1],5000),null);
+  assert.equal(costs.videoCostForOwner(t,{...users[0],volcanoCostAccess:"none"},5000),null);
+  assert.equal(costs.videoCostForOwner(t,users[0],"bad"),null);
+});

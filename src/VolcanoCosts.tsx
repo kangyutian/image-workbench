@@ -14,7 +14,7 @@ type Account = Periods & {
 };
 type Report = {
   date:string; selectedMonth:string; scope:Scope; generatedAt:string;
-  totals:Periods; accounts:Account[]; deductionsConfigured?:boolean;
+  totals:Periods; accounts:Account[]; deductionsConfigured?:boolean; payBps?:number;
 };
 type Deduction = {
   month:string; model:string; endTime:string; unmatched:number;
@@ -24,20 +24,23 @@ type Deduction = {
 const endpoint="/workbench/volcano-video/costs";
 const number=(n:number)=>n.toLocaleString("zh-CN");
 const incomplete=(m:Metric)=>m.unknown + m.unpriced + m.review > 0;
+export function formatVideoCost(microCny:number) {
+  if (microCny>0 && microCny<10_000) return "< ¥0.01";
+  return "¥"+(microCny/1e6).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2});
+}
 function amount(m:Metric) {
-  if (m.microCny===0 && incomplete(m)) return "待核";
-  if (m.microCny>0 && m.microCny<10_000) return "< ¥0.01";
-  return "¥"+(m.microCny/1e6).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2});
+  return m.microCny===0 && incomplete(m) ? "待核" : formatVideoCost(m.microCny);
 }
 function note(m:Metric) {
   return [m.review && m.review+" 笔待核",m.unknown && m.unknown+" 笔用量未知",m.unpriced && m.unpriced+" 笔未定价",
-    m.legacy && m.legacy+" 笔历史任务按移动云公开价折算"].filter(Boolean).join("，");
+    m.legacy && m.legacy+" 笔历史任务按移动云参考价折算"].filter(Boolean).join("，");
 }
 function filteredTotal(rows:Account[]) {
   const sum:Metric={tokens:0,microCny:0,success:0,unknown:0,review:0,legacy:0,unpriced:0};
   for (const row of rows) {
     for (const key of Object.keys(sum) as (keyof Metric)[]) sum[key]+=row.selected[key];
   }
+  sum.microCny=Math.round(sum.microCny*100)/100;
   return sum;
 }
 export function canSeeCosts(user:WorkbenchUser) {
@@ -107,7 +110,7 @@ function exportDaily(rows:Account[], month:string) {
   const lines=[["日期（北京时间）","工作台账号","成功任务","已知 tokens","预估费用（元）","说明"]];
   for (const account of rows) for (const d of account.days) {
     lines.push([d.date,account.username+(account.deleted?"（已删除）":""),String(d.success),String(d.tokens),
-      !d.microCny && incomplete(d) ? "" : (d.microCny/1e6).toFixed(6),note(d)]);
+      !d.microCny && incomplete(d) ? "" : (d.microCny/1e6).toFixed(8),note(d)]);
   }
   const quote=(s:string)=>'"'+(/^[=+@-]/.test(s)?"'":"")+s.replace(/"/g,'""')+'"';
   const blob=new Blob(["\ufeff"+lines.map(row=>row.map(quote).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"});
@@ -193,7 +196,7 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
           {incomplete(report.totals[key]) && <small>{note(report.totals[key])}</small>}
         </div>)}
         <div><span>本月预估费用</span><strong>{amount(report.totals.month)}</strong>
-          <small>{current} · {scope==="team"?report.accounts.length+" 个账号":"仅本人"}</small></div>
+          <small>{report.payBps && report.payBps<10000 ? "按折后单价估算" : current} · {scope==="team"?report.accounts.length+" 个账号":"仅本人"}</small></div>
       </div>
       <section className="cost-sheet">
         <header><h2>{scope==="team"?"账号明细":"我的明细"}</h2>
@@ -223,7 +226,9 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
       </section>
       <div className="cost-notes">
         {note(total) && <p>* {note(total)}。待核和未知用量不计入合计，未定价的任务只计用量。</p>}
-        <p>按成功任务的模型、分辨率和有无视频输入，采用<a href="https://ecloud.10086.cn/op-help-center/doc/article/99591" target="_blank" rel="noreferrer">移动云公开单价</a>估算。未扣除资源包和折扣，实付金额以移动云账单为准。</p>
+        <p>{report.payBps && report.payBps<10000
+          ? <>Seedance 2.0 和 2.5 的 480p、720p、1080p 按移动云按量单价的 {report.payBps/1000} 折估算，其他规格沿用公开单价。</>
+          : <>按移动云公开单价估算。</>}仅上传图片按无视频输入计价。上游生成成功即计入，恢复保存不会重复计费。预估不扣减资源包，实付以移动云账单为准。</p>
         <p>仅含工作台内任务。多人使用同一把 Key 时，分别计入各自账号。更新于 {new Date(report.generatedAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"})}。</p>
       </div>
       {user.role==="admin" && scope==="team" && <Reconciliation key={report.selectedMonth} report={report} actor={user.accountId}/>}

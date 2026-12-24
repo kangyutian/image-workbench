@@ -39,6 +39,7 @@ export interface VolcanoVideoTask {
   results: Array<{ url: string }>;
   error: string;
   providerStatus?: string;
+  estimatedMicroCny?: number;
   providerUsage?: { completion_tokens?: number; total_tokens?: number; tool_usage?: { web_search?: number } };
   warning?: string;
   submissionUncertain?: boolean;

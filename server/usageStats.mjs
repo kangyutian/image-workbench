@@ -101,10 +101,11 @@ function emptyAccount(accountId, username, status, role = null) {
 
 function addProviderUsage(bucket, entry) {
   const tokens = Math.max(0, Number(entry.providerTokens) || 0);
-  if (entry.provider !== "volcano-official" || entry.status === "done") bucket.providerTokens += tokens;
+  const generated = entry.status === "done" || entry.providerSucceeded;
+  if (entry.provider !== "volcano-official" || generated) bucket.providerTokens += tokens;
   if (entry.provider !== "volcano-official") return;
-  if (entry.status === "done" && !tokens) bucket.unknownTokenCount = (bucket.unknownTokenCount || 0) + 1;
-  if (entry.status !== "done" && tokens) bucket.reviewTokens = (bucket.reviewTokens || 0) + tokens;
+  if (generated && !tokens) bucket.unknownTokenCount = (bucket.unknownTokenCount || 0) + 1;
+  if (!generated && tokens) bucket.reviewTokens = (bucket.reviewTokens || 0) + tokens;
 }
 
 function addEntryToBucket(bucket, entry, { includeTask = true } = {}) {
@@ -186,8 +187,8 @@ export function summarizeUsage({ trackingStartedAt, lastSyncedAt = null, pending
     addEntryToBucket(account, { ...entry, amountUsd }, { includeTask: taskInRange });
     if (taskInRange && entry.taskId) {
       const reason = entry.provider === "volcano-official"
-        ? entry.status === "done" && !entry.providerTokens ? "成功但用量未知"
-          : entry.status !== "done" && entry.providerTokens ? "用量待核" : ""
+        ? (entry.status === "done" || entry.providerSucceeded) && !entry.providerTokens ? "成功但用量未知"
+          : entry.status !== "done" && !entry.providerSucceeded && entry.providerTokens ? "用量待核" : ""
         : ["failed","unresolved"].includes(entry.billingSync?.status) ? "账单未核实" : "";
       if (reason) (account.exceptions ??= []).push({
         taskId: entry.taskId, modelId: entry.modelId, createdAt: entry.createdAt, reason,

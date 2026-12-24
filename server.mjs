@@ -28,7 +28,7 @@ import { envKeyForImage2Model, image2EndpointFor } from "./server/image2Models.m
 import { isKlingImageRequest, klingImageModelInfo, klingImagePayloadFor, normalizeKlingImageInput, requiresDedicatedKlingImageKey, validateKlingImageInput } from "./server/klingImageModels.mjs";
 import { cutoutEndpointFor, cutoutEnvKey, cutoutPayloadFor, isCutoutRequest, normalizeCutoutInput, validateCutoutInput } from "./server/cutoutModels.mjs";
 import { UsageLedger } from "./server/usageLedger.mjs";
-import { costAccess, costAccessLevels, costScopeAllowed, volcanoReport } from "./server/volcanoCosts.mjs";
+import { costAccess, costAccessLevels, costScopeAllowed, volcanoReport, videoCostForOwner } from "./server/volcanoCosts.mjs";
 import { deductionsConfigured, readDeductions } from "./server/momaDeductions.mjs";
 import { UsageSynchronizer } from "./server/usageSynchronizer.mjs";
 import { normalizeUsageModule, normalizeUsageRange, summarizeUsage } from "./server/usageStats.mjs";
@@ -2245,6 +2245,8 @@ function missingVideoReferences(task, owner) {
 
 function publicVideoTask(task, owner) {
   const result = publicTask(task);
+  const estimate = videoCostForOwner(task,owner);
+  if (estimate !== null) result.estimatedMicroCny = estimate;
   result.missingReferences = missingVideoReferences(task, owner);
   if (result.resumeAvailable) {
     try { volcanoKeyForTask(task); }
@@ -2285,7 +2287,7 @@ function handleVolcanoVideoTaskGet(req, res, owner) {
   const id = decodeURIComponent(req.url.match(/^\/workbench\/volcano-video\/tasks\/([^/?]+)/)?.[1] || "");
   const task = taskStore.get(id);
   if (!isVolcanoVideoTask(task) || !ownsTask(task, owner)) return sendJson(res, 404, { message: "视频任务不存在。" });
-  sendJson(res, 200, { task: publicTask(task) });
+  sendJson(res, 200, { task: publicVideoTask(task,owner) });
 }
 
 function handleVolcanoVideoMedia(req, res, owner) {
@@ -3767,6 +3769,13 @@ httpServer.listen(port, host, () => {
 
 for (const task of taskStore.list().filter((item) => !item.suiteId)) {
   const action = recoveryAction(task);
+  if (action === "resume-download") {
+    try { volcanoKeyForTask(task); } catch { continue; }
+    const recovered = patchTaskAndUsage(task.id, {
+      status:"queued", error:"", warning:"正在恢复已生成的视频。", downloadRecoveryAttempted:true,
+    });
+    if (recovered) taskScheduler.enqueue(recovered);
+  }
   if (action === "enqueue") {
     recordUsageTask(task);
     taskScheduler.enqueue(task);

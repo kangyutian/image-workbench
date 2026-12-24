@@ -38,11 +38,26 @@ function periods() {
   return { today:metric(), yesterday:metric(), month:metric(), selected:metric() };
 }
 
-function charge(entry, task) {
+function paymentRate(value) {
+  if (value === undefined || value === "") return 10000;
+  if (!/^[1-9]\d{0,4}$/.test(String(value)) || Number(value)>10000) throw new Error("移动云计价比例配置无效。");
+  return Number(value);
+}
+
+function priceFen(model, resolution, hasVideo, payBps) {
+  const published = rates.get(model)?.[resolution]?.[hasVideo ? 1 : 0];
+  const eligible = ["doubao-seedance-2.0","doubao-seedance-2.5"].includes(model)
+    && ["480p","720p","1080p"].includes(resolution);
+  return Math.round(published * (eligible ? payBps : 10000) / 100);
+}
+
+function charge(entry, task, payBps) {
   const result = metric();
-  const tokens = entry.providerTokens || (task?.providerTaskId ? Number(task.providerUsage?.completion_tokens) : 0);
+  const tokens = entry.providerTokens || (task?.providerTaskId ? Number(task.providerUsage?.total_tokens || task.providerUsage?.completion_tokens) : 0);
   const known = Number.isSafeInteger(tokens) && tokens > 0;
-  if (entry.status !== "done") {
+  // A local download failure does not undo a successful, billable generation.
+  const generated = task?.providerTaskId && ["succeeded","completed"].includes(task.providerStatus);
+  if (entry.status !== "done" && !generated) {
     result.review = Number(known || (task?.submissionUncertain && !task.reviewClosedAt));
     return result;
   }
@@ -55,21 +70,24 @@ function charge(entry, task) {
   const channel = task?.volcanoCredential?.provider;
   const res = String(task?.input?.resolution || "").toLowerCase();
   const hasVideo = Array.isArray(task?.input?.references) && task.input.references.some(ref => ref?.type === "video");
-  const price = rates.get(entry.modelId)?.[res]?.[hasVideo ? 1 : 0];
+  const price = priceFen(entry.modelId,res,hasVideo,payBps);
   const units = Number(task?.providerUsage?.completion_tokens ?? result.tokens);
   if (!Number.isFinite(price) || !Number.isSafeInteger(units) || units <= 0 ||
       !task || (task.volcanoCredential && channel !== "cme" && task.volcanoCredential.id !== "cme")) {
     result.unpriced = 1;
   } else {
-    // CNY × 1e6, so rounding occurs only after summation at presentation time.
-    result.microCny = units * price;
+    result.microCny = units * price / 100;
     result.legacy = Number(!task.volcanoCredential);
   }
   return result;
 }
 
 function add(sum, value) {
-  for (const key of Object.keys(value)) sum[key] += value[key];
+  for (const key of Object.keys(value)) {
+    // Keep hundredths of a micro-yuan exact, including across daily subtotals.
+    if (key === "microCny") sum[key] = (Math.round(sum[key]*100) + Math.round(value[key]*100))/100;
+    else sum[key] += value[key];
+  }
 }
 
 function addBucket(map, label, value) {
@@ -77,8 +95,16 @@ function addBucket(map, label, value) {
   add(map.get(label),value);
 }
 
-export function volcanoReport({entries,getTask,users,actor,scope="self",month,now=new Date()}) {
+export function videoCostForOwner(task,owner,payBps=process.env.MOMA_SEEDANCE_PAY_BPS) {
+  if (!owner?.accountId || owner.accountId!==task.accountId || !costScopeAllowed(owner,"self")) return null;
+  try { payBps = paymentRate(payBps); } catch { return null; }
+  const value = charge({status:task.status,modelId:task.input?.modelId,providerTokens:task.providerUsage?.total_tokens},task,payBps);
+  return value.microCny || null;
+}
+
+export function volcanoReport({entries,getTask,users,actor,scope="self",month,now=new Date(),payBps=process.env.MOMA_SEEDANCE_PAY_BPS}) {
   if (!actor?.accountId || !costScopeAllowed(actor,scope)) throw new Error("没有费用查看权限。");
+  payBps = paymentRate(payBps);
   const date = beijingDay(now.getTime());
   const yesterday = beijingDay(now.getTime()-86_400_000);
   const thisMonth = date.slice(0,7);
@@ -112,7 +138,7 @@ export function volcanoReport({entries,getTask,users,actor,scope="self",month,no
     if (day.startsWith(selectedMonth)) periodsToAdd.push("selected");
     if (!periodsToAdd.length) continue;
     const task = getTask(entry.taskId);
-    const value = charge(entry, task?.accountId === entry.accountId ? task : null);
+    const value = charge(entry, task?.accountId === entry.accountId ? task : null,payBps);
     if (!value.success && !value.review) continue;
     const row = account(entry.accountId,entry.owner);
     for (const period of periodsToAdd) {
@@ -125,7 +151,7 @@ export function volcanoReport({entries,getTask,users,actor,scope="self",month,no
     }
   }
   return {
-    date, selectedMonth, scope, generatedAt:now.toISOString(), totals,
+    date, selectedMonth, scope, generatedAt:now.toISOString(), totals, payBps,
     accounts:[...accounts.values()].map(({days,models,...row})=>({
       ...row,
       days:[...days].map(([date,m])=>({date,...m})).sort((a,b)=>b.date.localeCompare(a.date)),

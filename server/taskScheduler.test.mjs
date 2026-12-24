@@ -38,3 +38,12 @@ test("starts image and video tasks together under two shared slots", async () =>
   assert.equal(scheduler.snapshot().active, 2);
   release();
 });
+
+test("restart retries a recent confirmed video download once, never a new generation",()=>{
+  const task={kind:"video",status:"error",input:{provider:"volcano-official"},providerTaskId:"remote",
+    providerStatus:"succeeded",resumeAvailable:true,providerVideoUrl:"https://example.org/movie",createdAt:new Date().toISOString()};
+  assert.equal(recoveryAction(task),"resume-download");
+  for(const change of [{providerTaskId:null},{providerStatus:"failed"},{resumeAvailable:false},{submissionUncertain:true},
+    {downloadRecoveryAttempted:true},{createdAt:"2020-01-01"},{input:{provider:"other"}},{status:"cancelled"}])
+    assert.equal(recoveryAction({...task,...change}),"ignore");
+});

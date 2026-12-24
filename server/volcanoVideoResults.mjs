@@ -1,10 +1,11 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { execFile } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
+import { open } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import ffmpegPath from "ffmpeg-static";
 import ffprobeStatic from "ffprobe-static";
@@ -14,13 +15,26 @@ const RESULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const execFileAsync = promisify(execFile);
 const ffprobePath = ffprobeStatic?.path;
 
-async function ensureBrowserCompatibleVideo(path, outputPath, timeoutMs) {
+async function isH264(path) {
   if (!ffprobePath || !ffmpegPath) throw new Error("Video compatibility tools are unavailable on the server.");
   const { stdout } = await execFileAsync(ffprobePath, ["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json", path], { timeout: 60_000, maxBuffer: 1024 * 1024 });
   const streams = JSON.parse(stdout).streams || [];
   const video = streams.find((stream) => stream.codec_type === "video");
   if (!video) throw new Error("Seedance result contains no video stream.");
-  if (String(video.codec_name).toLowerCase() === "h264") return false;
+  return String(video.codec_name).toLowerCase() === "h264";
+}
+
+async function canReuseResult(path, maxBytes) {
+  try {
+    const file = lstatSync(path);
+    if (!file.isFile() || !file.size || file.size > maxBytes || !await isH264(path)) return false;
+    await execFileAsync(ffmpegPath, ["-nostdin", "-v", "error", "-xerror", "-i", path, "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"], {timeout:120_000});
+    return true;
+  } catch { return false; }
+}
+
+async function ensureBrowserCompatibleVideo(path, outputPath, timeoutMs) {
+  if (await isH264(path)) return false;
   await execFileAsync(ffmpegPath, ["-y", "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-tag:v", "avc1", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", outputPath], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
   return true;
 }
@@ -59,6 +73,94 @@ async function safeResultUrl(value, lookupImpl) {
   return url;
 }
 
+const tooLarge = () => new Error("Seedance video exceeds the local storage size limit.");
+
+async function downloadVideo(source, path, { fetchImpl, lookupImpl, maxBytes, timeoutMs, idleTimeoutMs, retryDelayMs }) {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const file = await open(path, "wx", 0o600);
+  let offset = 0;
+  let validator = "";
+  let total = null;
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (deadline.aborted) break;
+      if (attempt) await delay(retryDelayMs * 2 ** (attempt-1), undefined, {signal:deadline}).catch(()=>{});
+      if (deadline.aborted) break;
+      // Append only when the server can verify that the object has not changed.
+      const resume = offset > 0 && validator && (total === null || offset < total);
+      const headers = { "Accept-Encoding":"identity" };
+      if (resume) {
+        headers.Range = "bytes=" + offset + "-";
+        headers["If-Range"] = validator;
+      }
+      const idle = new AbortController();
+      const signal = AbortSignal.any([idle.signal,deadline]);
+      const timer = setTimeout(()=>idle.abort(),idleTimeoutMs);
+      let response;
+      try {
+        let url = source;
+        for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
+          response = await fetchImpl(url, { headers, redirect:"manual", signal });
+          if (![301,302,303,307,308].includes(response.status)) break;
+          const location = response.headers.get("location");
+          await response.body?.cancel();
+          if (!location || redirect === MAX_REDIRECTS) throw new Error("Seedance video download redirected too many times.");
+          url = await safeResultUrl(new URL(location,url).href,lookupImpl);
+        }
+        if ([408,429,500,502,503,504].includes(response.status)) continue;
+        if (response.status !== 200 && response.status !== 206) throw new Error(`Seedance video download failed (HTTP ${response.status}).`);
+        const type = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+        if (!type.startsWith("video/") && type !== "application/octet-stream") throw new Error("Seedance result is not a video file.");
+        if (!response.body) throw new Error("Seedance returned an empty video file.");
+        if (!/^(identity)?$/i.test(response.headers.get("content-encoding") || "")) throw new Error("视频下载编码不支持断点校验。");
+        const length = response.headers.has("content-length") ? Number(response.headers.get("content-length")) : null;
+        if (length !== null && (!Number.isSafeInteger(length) || length < 0 || length > maxBytes)) throw tooLarge();
+        const etag = response.headers.get("etag");
+        const identity = etag?.startsWith('"') ? etag : response.headers.get("last-modified");
+        let end = length;
+        if (response.status === 206) {
+          const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("content-range") || "");
+          const size = Number(range?.[3]);
+          end = Number(range?.[2]) + 1;
+          if (!resume || !range || Number(range[1]) !== offset || end <= offset || end > size ||
+              (total !== null && size !== total) || (length !== null && offset + length !== end) ||
+              (identity && identity !== validator)) throw new Error("视频续传数据不一致，请恢复结果。");
+          total = size;
+        } else {
+          if (offset) await file.truncate(0);
+          offset = 0;
+          validator = identity;
+          total = length;
+        }
+        if (total > maxBytes) throw tooLarge();
+        for await (const chunk of Readable.fromWeb(response.body, {signal})) {
+          timer.refresh();
+          if (offset + chunk.length > maxBytes) throw tooLarge();
+          if (end !== null && offset + chunk.length > end) throw new Error("视频下载长度校验失败。");
+          let pos = 0;
+          while (pos < chunk.length) {
+            const {bytesWritten} = await file.write(chunk,pos,chunk.length-pos,offset);
+            if (!bytesWritten) throw new Error("视频写入失败。");
+            offset += bytesWritten;
+            pos += bytesWritten;
+          }
+        }
+        if (offset && (total === null || offset === total)) return;
+      } catch (err) {
+        const code = err.cause?.code || err.code || "";
+        if (!signal.aborted && !/^(terminated|fetch failed|socket hang up)$/i.test(err.message) &&
+            !/^(UND_ERR_|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|EPIPE|ERR_STREAM_PREMATURE_CLOSE)/.test(code)) throw err;
+      } finally {
+        clearTimeout(timer);
+        if (response?.body && !response.body.locked) await response.body.cancel().catch(()=>{});
+      }
+    }
+    throw new Error("视频下载中断，自动续传未完成。请点击「恢复结果」继续保存。");
+  } finally {
+    await file.close();
+  }
+}
+
 export function createVolcanoVideoResultStore({
   root,
   fetchImpl = globalThis.fetch,
@@ -66,6 +168,9 @@ export function createVolcanoVideoResultStore({
   maxBytes = 750 * 1024 * 1024,
   maxStorageBytes = 15 * 1024 * 1024 * 1024,
   timeoutMs = 45 * 60 * 1000,
+  idleTimeoutMs = 30_000,
+  retryDelayMs = 1000,
+  prepareVideo = ensureBrowserCompatibleVideo,
 } = {}) {
   if (!root) throw new Error("A result storage directory is required.");
   if (typeof fetchImpl !== "function") throw new Error("A Fetch implementation is required.");
@@ -74,8 +179,12 @@ export function createVolcanoVideoResultStore({
   return async function storeResult(taskId, sourceUrl) {
     const id = String(taskId || "");
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new Error("Invalid video task ID.");
-    let url = await safeResultUrl(sourceUrl, lookupImpl);
+    const url = await safeResultUrl(sourceUrl, lookupImpl);
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    const destination = join(root, `${id}.mp4`);
+    const mediaUrl = `/workbench/volcano-video/tasks/${encodeURIComponent(id)}/media`;
+    // The process can exit after the atomic rename but before the ledger update.
+    if (existsSync(destination) && await canReuseResult(destination, maxBytes)) return mediaUrl;
     const storedBytes = readdirSync(root).reduce((total, name) => {
       if (!/^[A-Za-z0-9_-]{1,100}\.mp4$/.test(name)) return total;
       try { return total + statSync(join(root, name)).size; } catch { return total; }
@@ -83,36 +192,11 @@ export function createVolcanoVideoResultStore({
     if (storedBytes + reservedBytes + maxBytes > maxStorageBytes) throw new Error("Seedance result storage is full; remove older videos before generating more.");
     reservedBytes += maxBytes;
     try {
-      let response;
-      for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect += 1) {
-        response = await fetchImpl(url, { redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
-        if (![301, 302, 303, 307, 308].includes(response.status)) break;
-        const location = response.headers.get("location");
-        await response.body?.cancel();
-        if (!location || redirect === MAX_REDIRECTS) throw new Error("Seedance video download redirected too many times.");
-        url = await safeResultUrl(new URL(location, url).toString(), lookupImpl);
-      }
-      if (!response?.ok) throw new Error(`Seedance video download failed (HTTP ${response?.status || 0}).`);
-      const contentType = String(response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-      if (!(contentType.startsWith("video/") || contentType === "application/octet-stream")) throw new Error("Seedance result is not a video file.");
-      const advertisedSize = Number(response.headers.get("content-length") || 0);
-      if (advertisedSize > maxBytes) throw new Error("Seedance video exceeds the local storage size limit.");
-      if (!response.body) throw new Error("Seedance returned an empty video file.");
-
-      const destination = join(root, `${id}.mp4`);
       const temporary = join(root, `${id}.${process.pid}.${Date.now()}.download.tmp`);
       const compatible = join(root, `${id}.${process.pid}.${Date.now()}.compatible.tmp`);
-      let bytes = 0;
-      const limiter = new Transform({
-        transform(chunk, _encoding, callback) {
-          bytes += chunk.length;
-          callback(bytes > maxBytes ? new Error("Seedance video exceeds the local storage size limit.") : null, chunk);
-        },
-      });
       try {
-        await pipeline(Readable.fromWeb(response.body), limiter, createWriteStream(temporary, { flags: "wx", mode: 0o600 }));
-        if (bytes === 0) throw new Error("Seedance returned an empty video file.");
-        const transcoded = await ensureBrowserCompatibleVideo(temporary, compatible, timeoutMs);
+        await downloadVideo(url, temporary, {fetchImpl,lookupImpl,maxBytes,timeoutMs,idleTimeoutMs,retryDelayMs});
+        const transcoded = await prepareVideo(temporary, compatible, timeoutMs);
         const source = transcoded ? compatible : temporary;
         if (statSync(source).size > maxBytes) throw new Error("Browser-compatible Seedance video exceeds the local storage size limit.");
         renameSync(source, destination);
@@ -122,7 +206,7 @@ export function createVolcanoVideoResultStore({
         try { if (existsSync(compatible)) unlinkSync(compatible); } catch { /* Keep the original storage error. */ }
         throw error;
       }
-      return `/workbench/volcano-video/tasks/${encodeURIComponent(id)}/media`;
+      return mediaUrl;
     } finally {
       reservedBytes -= maxBytes;
     }

@@ -180,3 +180,12 @@ test("exposes only local references for unresolved charges and uncertain video r
   assert.equal(usage.totals.billingFailedCount,1);
   assert.ok(!JSON.stringify(usage).includes("private"));
 });
+
+test("a confirmed generation with an interrupted local save has known usage",()=>{
+  const entry={owner:"alice",accountId:"account-alice",taskId:"movie",kind:"video",provider:"volcano-official",modelId:"doubao-seedance-2.5",
+    createdAt:"2026-12-01T02:00:00.000Z",status:"error",providerSucceeded:true,providerTokens:1234,billingRecords:[]};
+  const summary=summarizeUsage({entries:[entry],module:"official-video",users:[{accountId:"account-alice",username:"alice",role:"user"}]});
+  assert.equal(summary.totals.providerTokens,1234);
+  assert.equal(summary.totals.reviewTokens,0);
+  assert.equal(summary.accounts[0].exceptions?.length||0,0);
+});
