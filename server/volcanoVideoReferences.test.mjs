@@ -1,8 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateVolcanoVideoInput, volcanoVideoPayloadFor } from './volcanoVideo.mjs';
+import { CME_VIDEO_MODELS, validateVolcanoVideoInput, volcanoVideoPayloadFor } from './volcanoVideo.mjs';
 const image = (i) => ({stagedUploadId: `upload_${i}`, mimeType:'image/png', size:3, fileName:`${i}.png`});
 const base = { model:'doubao-seedance-2.0', prompt:'show product', ratio:'9:16', duration:5, resolution:'720p', generateAudio:true };
+test('MoMA video submissions use generation IDs, independent of catalog prefixes and Ark versions', () => {
+  const input = { ...base, ratio: '16:9', duration: 15, referenceImages: [image(1), image(2), image(3)] };
+  const urls = ['YWJj', 'ZGVm', 'Z2hp'].map(data => 'data:image/png;base64,' + data);
+  const payload = volcanoVideoPayloadFor(input, 'attempt-1', '', urls, [], CME_VIDEO_MODELS);
+  assert.equal(payload.model, 'doubao-seedance-2.0');
+  assert.equal(payload.content.filter(item => item.role === 'reference_image').length, 3);
+  assert.equal(payload.safety_identifier, 'attempt-1');
+  assert.equal(volcanoVideoPayloadFor({ ...base, model: 'doubao-seedance-2.5' }, '', '', [], [], CME_VIDEO_MODELS).model, 'doubao-seedance-2.5');
+  assert.equal(volcanoVideoPayloadFor(base).model, 'doubao-seedance-2-0-260128');
+});
 test('reference images retain ordering and reference role', () => {
   const input = {...base, referenceImages:[image(1), image(2)]};
   assert.deepEqual(validateVolcanoVideoInput(input), []);

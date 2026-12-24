@@ -191,13 +191,19 @@ export function publicTask(task) {
     if (clone.input.firstFrameImage) clone.input.firstFrameImage = publicImageMetadata(clone.input.firstFrameImage);
     if (Array.isArray(clone.input.referenceImages)) clone.input.referenceImages = clone.input.referenceImages.map(publicImageMetadata);
   }
-  if (clone.error === "fetch failed" || (task.input?.provider === "volcano-official" && task.submissionUncertain && /^(?:getaddrinfo|connect|socket hang up)\b/i.test(clone.error || ""))) {
-    if (task.input?.provider === "volcano-official") {
-      const cme = task.volcanoCredential?.id === "cme" || task.volcanoCredential?.provider === "cme";
-      clone.error = `${cme ? "移动云 MoMA" : "火山视频"}上游网络连接中断。`;
-    } else {
-      clone.error = "WaveSpeedAI 上游网络连接暂时中断，请稍后重试。";
+  if (task.input?.provider === "volcano-official") {
+    const cme = task.volcanoCredential?.id === "cme" || task.volcanoCredential?.provider === "cme";
+    const channel = cme ? "移动云 MoMA" : "火山视频";
+    if (cme && /HTTP 404 · InvalidEndpointOrModel\.NotFound/.test(clone.error || "")) {
+      clone.error = "移动云 MoMA 未找到本次提交的模型或接入点（HTTP 404 · InvalidEndpointOrModel.NotFound）。";
+    } else if (task.submissionUncertain && /^The operation was aborted\.?$/i.test(clone.error || "")) {
+      clone.error = `${channel}提交请求中断，未收到任务编号。`;
+      if (!task.submissionTag && !task.reviewClosedAt) clone.error += "此旧任务缺少自动匹配标识，请管理员按提交时间核对账单。";
+    } else if (clone.error === "fetch failed" || (task.submissionUncertain && /^(?:getaddrinfo|connect|socket hang up)\b/i.test(clone.error || ""))) {
+      clone.error = `${channel}上游网络连接中断。`;
     }
+  } else if (clone.error === "fetch failed") {
+    clone.error = "WaveSpeedAI 上游网络连接暂时中断，请稍后重试。";
   }
   if (Array.isArray(clone?.input?.images)) clone.input.images = clone.input.images.map(publicImageMetadata);
   return clone;

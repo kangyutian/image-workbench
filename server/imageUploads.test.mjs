@@ -132,6 +132,20 @@ test("public task responses hide prediction and billing internals", () => {
   assert.equal("accountId" in task, false);
 });
 
+test("MoMA model rejection and interrupted legacy submissions have distinct public diagnostics", () => {
+  const task = { status: "error", input: { provider: "volcano-official" }, volcanoCredential: { provider: "cme" } };
+  const rejected = publicTask({ ...task, error: "Model Not Found (HTTP 404 · InvalidEndpointOrModel.NotFound)", retryable: true });
+  assert.match(rejected.error, /移动云.*模型.*404/);
+  assert.equal(rejected.retryable, true);
+  const aborted = publicTask({ ...task, error: "The operation was aborted", submissionUncertain: true, retryable: false });
+  assert.match(aborted.error, /移动云.*中断.*管理员/);
+  assert.equal(aborted.submissionUncertain, true);
+  assert.equal(aborted.retryable, false);
+  assert.ok(!("volcanoCredential" in aborted));
+  const tagged = publicTask({ ...task, submissionTag: "new-attempt", error: "The operation was aborted", submissionUncertain: true });
+  assert.doesNotMatch(tagged.error, /管理员/);
+});
+
 test("public task responses translate the raw upstream fetch failure", () => {
   const task = publicTask({ id: "task-network-error", status: "error", error: "fetch failed" });
   assert.equal(task.error, "WaveSpeedAI 上游网络连接暂时中断，请稍后重试。");

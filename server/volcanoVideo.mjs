@@ -11,7 +11,8 @@ export const VOLCANO_VIDEO_MODELS = Object.freeze({
 
 export const CME_VIDEO_API_BASE_URL = "https://zhenze-huhehaote.cmecloud.cn";
 const cmeModelIds = {
-  "doubao-seedance-2.0": "gdmz/doubao-seedance-2.0",
+  // MoMA's /v1/models includes a gdmz/ prefix that the video creation endpoint rejects.
+  "doubao-seedance-2.0": "doubao-seedance-2.0",
   "doubao-seedance-2.5": "doubao-seedance-2.5",
 };
 export const CME_VIDEO_MODELS = Object.freeze(Object.fromEntries(Object.entries(VOLCANO_VIDEO_MODELS).map(
