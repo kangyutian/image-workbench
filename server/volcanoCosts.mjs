@@ -31,7 +31,7 @@ export function validCostMonth(month, today) {
 }
 
 function metric() {
-  return { tokens:0, microCny:0, success:0, review:0, unknown:0, unpriced:0, legacy:0 };
+  return { tokens:0, rawMicroCny:0, success:0, review:0, unknown:0, unpriced:0, legacy:0 };
 }
 
 function periods() {
@@ -44,14 +44,13 @@ function paymentRate(value) {
   return Number(value);
 }
 
-function priceFen(model, resolution, hasVideo, payBps) {
-  const published = rates.get(model)?.[resolution]?.[hasVideo ? 1 : 0];
-  const eligible = ["doubao-seedance-2.0","doubao-seedance-2.5"].includes(model)
-    && ["480p","720p","1080p"].includes(resolution);
-  return Math.round(published * (eligible ? payBps : 10000) / 100);
+// MoMA returns completion_tokens. The tariff is in yuan per million tokens,
+// so units * tariff is the original, undiscounted amount in micro-yuan.
+function priced(value, payBps) {
+  return { ...value, microCny:value.rawMicroCny * payBps / 10000 };
 }
 
-function charge(entry, task, payBps) {
+function charge(entry, task) {
   const result = metric();
   const tokens = entry.providerTokens || (task?.providerTaskId ? Number(task.providerUsage?.total_tokens || task.providerUsage?.completion_tokens) : 0);
   const known = Number.isSafeInteger(tokens) && tokens > 0;
@@ -70,24 +69,20 @@ function charge(entry, task, payBps) {
   const channel = task?.volcanoCredential?.provider;
   const res = String(task?.input?.resolution || "").toLowerCase();
   const hasVideo = Array.isArray(task?.input?.references) && task.input.references.some(ref => ref?.type === "video");
-  const price = priceFen(entry.modelId,res,hasVideo,payBps);
+  const price = rates.get(entry.modelId)?.[res]?.[hasVideo ? 1 : 0];
   const units = Number(task?.providerUsage?.completion_tokens ?? result.tokens);
   if (!Number.isFinite(price) || !Number.isSafeInteger(units) || units <= 0 ||
       !task || (task.volcanoCredential && channel !== "cme" && task.volcanoCredential.id !== "cme")) {
     result.unpriced = 1;
   } else {
-    result.microCny = units * price / 100;
+    result.rawMicroCny = units * price;
     result.legacy = Number(!task.volcanoCredential);
   }
   return result;
 }
 
 function add(sum, value) {
-  for (const key of Object.keys(value)) {
-    // Keep hundredths of a micro-yuan exact, including across daily subtotals.
-    if (key === "microCny") sum[key] = (Math.round(sum[key]*100) + Math.round(value[key]*100))/100;
-    else sum[key] += value[key];
-  }
+  for (const key of Object.keys(value)) sum[key] += value[key];
 }
 
 function addBucket(map, label, value) {
@@ -98,8 +93,8 @@ function addBucket(map, label, value) {
 export function videoCostForOwner(task,owner,payBps=process.env.MOMA_SEEDANCE_PAY_BPS) {
   if (!owner?.accountId || owner.accountId!==task.accountId || !costScopeAllowed(owner,"self")) return null;
   try { payBps = paymentRate(payBps); } catch { return null; }
-  const value = charge({status:task.status,modelId:task.input?.modelId,providerTokens:task.providerUsage?.total_tokens},task,payBps);
-  return value.microCny || null;
+  const value = charge({status:task.status,modelId:task.input?.modelId,providerTokens:task.providerUsage?.total_tokens},task);
+  return priced(value,payBps).microCny || null;
 }
 
 export function volcanoReport({entries,getTask,users,actor,scope="self",month,now=new Date(),payBps=process.env.MOMA_SEEDANCE_PAY_BPS}) {
@@ -138,7 +133,7 @@ export function volcanoReport({entries,getTask,users,actor,scope="self",month,no
     if (day.startsWith(selectedMonth)) periodsToAdd.push("selected");
     if (!periodsToAdd.length) continue;
     const task = getTask(entry.taskId);
-    const value = charge(entry, task?.accountId === entry.accountId ? task : null,payBps);
+    const value = charge(entry, task?.accountId === entry.accountId ? task : null);
     if (!value.success && !value.review) continue;
     const row = account(entry.accountId,entry.owner);
     for (const period of periodsToAdd) {
@@ -150,12 +145,16 @@ export function volcanoReport({entries,getTask,users,actor,scope="self",month,no
       addBucket(row.models,entry.modelId,value);
     }
   }
+  const pricedPeriods = row => ({
+    today:priced(row.today,payBps), yesterday:priced(row.yesterday,payBps),
+    month:priced(row.month,payBps), selected:priced(row.selected,payBps),
+  });
   return {
-    date, selectedMonth, scope, generatedAt:now.toISOString(), totals, payBps,
+    date, selectedMonth, scope, generatedAt:now.toISOString(), totals:pricedPeriods(totals), payBps,
     accounts:[...accounts.values()].map(({days,models,...row})=>({
-      ...row,
-      days:[...days].map(([date,m])=>({date,...m})).sort((a,b)=>b.date.localeCompare(a.date)),
-      models:[...models].map(([model,m])=>({model,...m})),
+      ...row,...pricedPeriods(row),
+      days:[...days].map(([date,m])=>({date,...priced(m,payBps)})).sort((a,b)=>b.date.localeCompare(a.date)),
+      models:[...models].map(([model,m])=>({model,...priced(m,payBps)})),
     })).sort((a,b)=>b.selected.microCny-a.selected.microCny || a.username.localeCompare(b.username)),
   };
 }

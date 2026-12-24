@@ -4,7 +4,7 @@ import type { VolcanoCostAccess, WorkbenchUser } from "./authApi";
 
 type Scope = "self" | "team";
 type Metric = {
-  tokens:number; microCny:number; success:number;
+  tokens:number; rawMicroCny:number; microCny:number; success:number;
   review:number; unknown:number; unpriced:number; legacy:number;
 };
 type Periods = { today:Metric; yesterday:Metric; month:Metric; selected:Metric };
@@ -14,7 +14,7 @@ type Account = Periods & {
 };
 type Report = {
   date:string; selectedMonth:string; scope:Scope; generatedAt:string;
-  totals:Periods; accounts:Account[]; deductionsConfigured?:boolean; payBps?:number;
+  totals:Periods; accounts:Account[]; deductionsConfigured?:boolean; payBps:number;
 };
 type Deduction = {
   month:string; model:string; endTime:string; unmatched:number;
@@ -35,12 +35,12 @@ function note(m:Metric) {
   return [m.review && m.review+" 笔待核",m.unknown && m.unknown+" 笔用量未知",m.unpriced && m.unpriced+" 笔未定价",
     m.legacy && m.legacy+" 笔历史任务按移动云参考价折算"].filter(Boolean).join("，");
 }
-function filteredTotal(rows:Account[]) {
-  const sum:Metric={tokens:0,microCny:0,success:0,unknown:0,review:0,legacy:0,unpriced:0};
+function filteredTotal(rows:Account[],payBps:number) {
+  const sum:Metric={tokens:0,rawMicroCny:0,microCny:0,success:0,unknown:0,review:0,legacy:0,unpriced:0};
   for (const row of rows) {
-    for (const key of Object.keys(sum) as (keyof Metric)[]) sum[key]+=row.selected[key];
+    for (const key of Object.keys(sum) as (keyof Metric)[]) if (key!=="microCny") sum[key]+=row.selected[key];
   }
-  sum.microCny=Math.round(sum.microCny*100)/100;
+  sum.microCny=sum.rawMicroCny*payBps/10000;
   return sum;
 }
 export function canSeeCosts(user:WorkbenchUser) {
@@ -106,11 +106,13 @@ export function PersonalCosts({actor,revision,open}:{actor:string; revision:stri
   </section>;
 }
 
-function exportDaily(rows:Account[], month:string) {
-  const lines=[["日期（北京时间）","工作台账号","成功任务","已知 tokens","预估费用（元）","说明"]];
+function exportDaily(rows:Account[], month:string, payBps:number) {
+  const lines=[["日期（北京时间）","工作台账号","成功任务","已知 tokens","预估费用（元）","说明","原价金额（元）","折算系数"]];
   for (const account of rows) for (const d of account.days) {
+    const pending=!d.rawMicroCny && incomplete(d);
     lines.push([d.date,account.username+(account.deleted?"（已删除）":""),String(d.success),String(d.tokens),
-      !d.microCny && incomplete(d) ? "" : (d.microCny/1e6).toFixed(8),note(d)]);
+      pending ? "" : (d.microCny/1e6).toFixed(10),note(d),
+      pending ? "" : (d.rawMicroCny/1e6).toFixed(6),String(payBps/10000)]);
   }
   const quote=(s:string)=>'"'+(/^[=+@-]/.test(s)?"'":"")+s.replace(/"/g,'""')+'"';
   const blob=new Blob(["\ufeff"+lines.map(row=>row.map(quote).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"});
@@ -177,7 +179,7 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
   const {report,error,refresh}=useCosts(user.accountId,scope,month);
   const rows=report?.accounts.filter(a=>scope==="self" || a.username.toLowerCase().includes(search.toLowerCase().trim())) || [];
   const current=report?.date.slice(0,7);
-  const total=filteredTotal(rows);
+  const total=filteredTotal(rows,report?.payBps ?? 10000);
   return <section className="cost-page" aria-label="火山费用">
     <header><div><h1>火山费用</h1>
       <p>{scope==="team"?"团队用量":user.username+" 的用量"}按任务提交时间统计，使用北京时间。</p></div>
@@ -196,7 +198,9 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
           {incomplete(report.totals[key]) && <small>{note(report.totals[key])}</small>}
         </div>)}
         <div><span>本月预估费用</span><strong>{amount(report.totals.month)}</strong>
-          <small>{report.payBps && report.payBps<10000 ? "按折后单价估算" : current} · {scope==="team"?report.accounts.length+" 个账号":"仅本人"}</small></div>
+          <small>{report.payBps<10000 && report.totals.month.rawMicroCny>0
+            ? <>原价 {formatVideoCost(report.totals.month.rawMicroCny)} × {report.payBps/10000}</>
+            : <>{current} · {scope==="team"?report.accounts.length+" 个账号":"仅本人"}</>}</small></div>
       </div>
       <section className="cost-sheet">
         <header><h2>{scope==="team"?"账号明细":"我的明细"}</h2>
@@ -205,7 +209,7 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
             <input type="month" aria-label="明细月份" min="2000-01" max={current} value={month || current}
               onChange={e=>{if(e.target.validity.valid) setMonth(e.target.value);}}/>
             {month && month!==current && <button type="button" onClick={()=>setMonth("")}>回到本月</button>}
-            <button type="button" disabled={!rows.some(a=>a.days.length)} onClick={()=>exportDaily(rows,report.selectedMonth)}><Download size={15}/>导出 CSV</button>
+            <button type="button" disabled={!rows.some(a=>a.days.length)} onClick={()=>exportDaily(rows,report.selectedMonth,report.payBps)}><Download size={15}/>导出 CSV</button>
           </div>
         </header>
         {scope==="team" ? <>
@@ -226,9 +230,8 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
       </section>
       <div className="cost-notes">
         {note(total) && <p>* {note(total)}。待核和未知用量不计入合计，未定价的任务只计用量。</p>}
-        <p>{report.payBps && report.payBps<10000
-          ? <>Seedance 2.0 和 2.5 的 480p、720p、1080p 按移动云按量单价的 {report.payBps/1000} 折估算，其他规格沿用公开单价。</>
-          : <>按移动云公开单价估算。</>}仅上传图片按无视频输入计价。上游生成成功即计入，恢复保存不会重复计费。预估不扣减资源包，实付以移动云账单为准。</p>
+        <p>预估费用 = 原价金额 × {report.payBps/10000}。原价按 API 返回的计费用量和移动云对应档位单价计算，汇总后显示到分。只上传图片按无视频输入计价。</p>
+        <p>上游生成成功即计入，恢复保存不会重复计费。预估不扣减资源包，实付以移动云账单为准。</p>
         <p>仅含工作台内任务。多人使用同一把 Key 时，分别计入各自账号。更新于 {new Date(report.generatedAt).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"})}。</p>
       </div>
       {user.role==="admin" && scope==="team" && <Reconciliation key={report.selectedMonth} report={report} actor={user.accountId}/>}
