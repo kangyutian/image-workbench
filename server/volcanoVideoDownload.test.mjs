@@ -73,6 +73,17 @@ test("a truncated body resumes at the first missing byte, including inside the i
   assert.equal(requests[1].headers["if-range"],'"v1"');
 });
 
+test("the client accepts consecutive shorter ranges only when each starts exactly at the next offset",async t=>{
+  const ranges=[];
+  t.mock.method(globalThis,"fetch",async (_,init)=>{
+    ranges.push(init.headers.range);
+    return ranges.length===1 ? partial("ab","0-1/6") : partial("cdef","2-5/6");
+  });
+  const blob=await new VideoDownload("item","Alice").run(new AbortController().signal,()=>{});
+  assert.equal(await blob.text(),"abcdef");
+  assert.equal(ranges[1],"bytes=2-5");
+});
+
 test("pause keeps bytes only in the job and resumes without requesting the prefix", async t => {
   const stop=new AbortController();
   const ranges=[];

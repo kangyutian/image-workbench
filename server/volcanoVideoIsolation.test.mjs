@@ -33,6 +33,18 @@ test("Seedance gallery shares finished videos separately and keeps original task
   });
   writeFileSync(join(data,"tasks.json"),JSON.stringify({tasks}));
   writeFileSync(join(data,"users.json"),JSON.stringify({users}));
+  const canvasId="a".repeat(32), exportId="b".repeat(32), assetId="c".repeat(32);
+  const accountId=users[2].accountId;
+  writeFileSync(join(data,"video-canvases.json"),JSON.stringify({canvases:[{id:canvasId,accountId}]}));
+  mkdirSync(join(data,"video-canvas-exports"));
+  writeFileSync(join(data,"video-canvas-exports",canvasId+"-"+exportId+".mp4"),"export");
+  writeFileSync(join(data,"assets.json"),JSON.stringify({assets:[
+    {id:assetId,accountId,videoReference:true,kind:"video",mimeType:"video/mp4"},
+  ]}));
+  mkdirSync(join(data,"assets"));
+  writeFileSync(join(data,"assets",assetId),"sample");
+  const canvasMedia="/workbench/volcano-video/canvases/"+canvasId+"/exports/"+exportId+"/media?download=1";
+  const reference="/workbench/volcano-video/references/"+assetId+"/media";
   const socket=createServer().listen(0,"127.0.0.1");
   await once(socket,"listening");
   const port=socket.address().port;
@@ -56,6 +68,27 @@ test("Seedance gallery shares finished videos separately and keeps original task
     assert.equal(login.status,200);
     const cookie=login.headers.get("set-cookie").split(";")[0];
     const read=(path,headers={})=>fetch(base+path,{headers:{cookie,...headers}});
+    if (user.username==="team") {
+      for (const url of [canvasMedia,reference]) assert.equal((await read(url,{Range:"bytes=-3"})).status,404);
+    }
+    if (user.username==="member") {
+      for (const [url,body] of [[canvasMedia,"export"],[reference,"sample"],[tasks[i].results[0].url,"test-2"]]) {
+        const head=await fetch(base+url,{method:"HEAD",headers:{cookie}});
+        assert.equal(head.status,200);
+        assert.equal(head.headers.get("accept-ranges"),"bytes");
+        const tag=head.headers.get("etag");
+        assert.match(tag,/^"[^"]+"$/);
+        const last=await read(url,{Range:"bytes=-3","If-Range":tag});
+        assert.equal(last.status,206);
+        assert.equal(last.headers.get("content-range"),"bytes 3-5/6");
+        assert.equal(await last.text(),body.slice(-3));
+        if(url===canvasMedia) assert.equal(last.headers.get("content-disposition"),'attachment; filename="video-canvas-'+exportId+'.mp4"');
+        const changed=await read(url,{Range:"bytes=3-","If-Range":'"stale"'});
+        assert.equal(changed.status,200);
+        assert.equal(await changed.text(),body);
+        assert.equal((await read(url,{Range:"bytes=7-"})).status,416);
+      }
+    }
     const response=await read(endpoint,{"X-Workbench-Account":user.accountId});
     assert.match(response.headers.get("cache-control")||"",/private, no-store/);
     assert.match((await read("/auth/me")).headers.get("cache-control")||"",/no-store/);
@@ -113,7 +146,7 @@ test("Seedance gallery shares finished videos separately and keeps original task
       const update=modules=>fetch(base+"/admin/users/member/modules",{method:"PATCH",
         headers:{cookie:adminCookie,"Content-Type":"application/json"},body:JSON.stringify({modules})});
       assert.equal((await update(["image"])).status,200);
-      for(const path of [gallery, gallery+"/movie-0/media", gallery+"/movie-0/poster",
+      for(const path of [gallery, gallery+"/movie-0/media", gallery+"/movie-0/poster",canvasMedia,reference,
         endpoint+"/"+tasks[i].id+"/poster", tasks[i].results[0].url+"?download=1"]) {
         assert.equal((await read(path)).status,403);
       }

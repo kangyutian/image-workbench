@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { buildSync } from "esbuild";
@@ -88,7 +89,7 @@ before(async () => {
       import "./src/styles.css";
       const root = createRoot(document.querySelector("main"));
       window.show = view => root.render(<StrictMode>{view === "remix" ? <VideoRemixWorkspace /> :
-        view === "canvas" ? <VideoCanvasWorkspace onUseAssets={async () => {}} /> : null}</StrictMode>);
+        view === "canvas" ? <VideoCanvasWorkspace accountId="canvas-account" onUseAssets={async () => {}} /> : null}</StrictMode>);
       window.show(location.hash.slice(1));
     ` },
   }).outputFiles;
@@ -323,6 +324,35 @@ browserTest("canvas edits made during a save stay dirty until acknowledged, then
   await page.reload();
   await chooseCanvas(page, "a");
   await button(page, "已保存").waitFor();
+});
+
+browserTest("canvas clips and exports stay idle until played and export downloads resume in the correct account", async t => {
+  const url=canvases+"/a/exports/first/media";
+  const page=await open(t,"canvas",{handle:path=>{
+    if(path===canvases+"/a/exports") return {exports:[{...job,url}]};
+    if(path.endsWith("/tasks")) return {tasks:[{id:"clip",status:"done",input:{duration:4,prompt:"test"},
+      results:[{url:"/workbench/volcano-video/tasks/clip/media"}]}]};
+  }});
+  const reads=[];
+  await page.route("**/media*", route=>{
+    const req=route.request();
+    reads.push({url:req.url(),headers:req.headers()});
+    if(reads.length===1) return route.abort();
+    return route.fulfill({status:206,contentType:"video/mp4",headers:{etag:'"canvas"',"content-range":"bytes 0-5/6"},body:"export"});
+  });
+  await chooseCanvas(page,"a");
+  const download=page.getByRole("button",{name:/下载成片/});
+  await download.waitFor();
+  await settle(page);
+  assert.equal(await page.locator("video[preload=metadata]").count(),0);
+  assert.deepEqual(reads,[]);
+  const event=page.waitForEvent("download");
+  await download.click();
+  const saved=await event;
+  assert.equal(saved.suggestedFilename(),"video-canvas-first.mp4");
+  assert.equal(await readFile(await saved.path(),"utf8"),"export");
+  assert.equal(reads.length,2);
+  assert.ok(reads.every(r=>r.url.endsWith(url+"?download=1") && r.headers["x-workbench-account"]==="canvas-account" && /^bytes=0-/.test(r.headers.range)));
 });
 
 browserTest("canvas history survives remount, excludes failed exports and ignores another canvas's late history", async t => {

@@ -65,6 +65,11 @@ test("real HTTP project uploads, restart recovery, missing assets, default permi
   const upload=()=>request(base+"/"+project.id+"/product-images",{media:{fileName:"product.png",mimeType:"image/png",dataUrl}});
   const result=await upload();
   assert.equal(result.status,201,result.message);
+  const media="http://127.0.0.1:"+port+result.project.productImages[0].previewUrl;
+  const preview=await fetch(media,{headers:{cookie,Range:"bytes=0-3"}});
+  assert.equal(preview.status,206);
+  assert.match(preview.headers.get("content-range"),/^bytes 0-3\//);
+  assert.equal((await preview.arrayBuffer()).byteLength,4);
   const batch=await Promise.all(Array.from({length:5},upload));
   assert.equal(batch.filter(r=>r.status===201).length,4);
   assert.equal((await request(base+"/"+project.id)).project.productImages.length,5);

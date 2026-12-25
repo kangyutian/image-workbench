@@ -50,6 +50,25 @@ test("a short body followed by a full response replaces partial bytes",async t=>
   await save();
   assert.equal(readFileSync(join(root,"task.mp4"),"utf8"),"UVWXYZ");
 });
+test("valid short 206 responses do not exhaust the upstream failure budget", async t=>{
+  const parts=Array.from("bcdef",(byte,i)=>()=>video(byte,{
+    "content-length":"1", "content-range":"bytes "+(i+1)+"-"+(i+1)+"/6",
+  },206));
+  const {calls,root,save}=fixture(t,[()=>video("a"),...parts]);
+  await save();
+  assert.equal(calls.length,6);
+  assert.equal(readFileSync(join(root,"task.mp4"),"utf8"),"abcdef");
+});
+test("transient name lookup failures retry inside the same save", async t=>{
+  let lookups=0;
+  const {calls,save}=fixture(t,[()=>video("abcdef")],{lookupImpl:async()=>{
+    if(!lookups++) throw Object.assign(new Error("Temporary DNS failure"),{code:"EAI_AGAIN"});
+    return [{address:"8.8.8.8"}];
+  }});
+  await save();
+  assert.equal(lookups,2);
+  assert.equal(calls.length,1);
+});
 test("invalid offsets, changed entity, oversized video, invalid redirects and permanent errors never publish",async t=>{
   for (const reply of [
     ()=>video("ef",{"content-range":"bytes 4-5/6","content-length":"2"},206),
@@ -79,8 +98,10 @@ test("recovery reuses a valid published MP4 after interruption between rename an
   const root=mkdtempSync(join(tmpdir(),"video-recovery-"));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   execFileSync(ffmpeg,["-v","error","-f","lavfi","-i","color=c=blue:s=96x96:r=12","-t","1","-an","-c:v","libx264",join(root,"task.mp4")]);
-  const store=createVolcanoVideoResultStore({root,lookupImpl:async()=>[{address:"8.8.8.8"}],
+  let lookups=0;
+  const store=createVolcanoVideoResultStore({root,lookupImpl:async()=>{lookups++;return [{address:"8.8.8.8"}];},
     fetchImpl:async()=>assert.fail("already stored file was downloaded again")});
   assert.equal(await store("task",source),"/workbench/volcano-video/tasks/task/media");
+  assert.equal(lookups,0);
   await assert.rejects(store("another",source),/downloaded again/);
 });

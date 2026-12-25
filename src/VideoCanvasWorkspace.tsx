@@ -1,4 +1,5 @@
 import { PointerEvent, useEffect, useRef, useState } from "react";
+import { useVideoDownloads } from "./VolcanoVideoDownload";
 import { listVideoReferences, type LibraryAsset } from "./lib/assetApi";
 import { loadVolcanoVideoTasks, type VolcanoVideoTask } from "./lib/volcanoVideoApi";
 import {
@@ -60,7 +61,9 @@ function readDraft(canvas: Canvas): Canvas | null {
   return { ...canvas, updatedAt, graph, clips, aspectRatio };
 }
 
-function CanvasExports({ canvasId, disabled, summary }: { canvasId: string; disabled: boolean; summary: string }) {
+function CanvasExports({ canvasId, disabled, summary, downloadButton, visible }: {
+  canvasId: string; disabled: boolean; summary: string; downloadButton: ReturnType<typeof useVideoDownloads>; visible: boolean;
+}) {
   const [history, setHistory] = useState<CanvasExport[]>([]);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
@@ -125,19 +128,19 @@ function CanvasExports({ canvasId, disabled, summary }: { canvasId: string; disa
     </div>}
     {!error && history[0]?.status === "error" && <p className="inline-error" role="alert">{history[0].error || "最近一次视频合成失败。"}</p>}
     {completed.length > 0 && <section className="video-canvas-export-result" aria-label="最近导出">
-      <video src={completed[0].url} controls playsInline preload="metadata" />
+      {visible && <video src={completed[0].url} controls playsInline preload="none" />}
       <div className="video-canvas-downloads">
         <strong>最近导出</strong>
-        {completed.map(job => <a key={job.id} className="secondary" href={job.url} download={`video-canvas-${job.id}.mp4`}>
-          下载成片 · {new Date(job.createdAt).toLocaleString("zh-CN")}
-        </a>)}
+        {completed.map(job => job.url && downloadButton(job.id, job.url,
+          "下载成片 · " + new Date(job.createdAt).toLocaleString("zh-CN"), canvasId))}
       </div>
     </section>}
   </>;
 }
 
-export function VideoCanvasWorkspace({ accountId, onUseAssets }: { accountId:string; onUseAssets: (assets: LibraryAsset[], task: VolcanoVideoTask) => Promise<void> }) {
+export function VideoCanvasWorkspace({ accountId, onUseAssets, visible = true }: { accountId:string; visible?: boolean; onUseAssets: (assets: LibraryAsset[], task: VolcanoVideoTask) => Promise<void> }) {
   const [canvases, setCanvases] = useState<Canvas[]>([]);
+  const downloadButton = useVideoDownloads(accountId);
   const [selectedId, setSelectedId] = useState("");
   const [drafts, setDrafts] = useState<Record<string, Canvas>>({});
   const [assets, setAssets] = useState<LibraryAsset[]>([]);
@@ -351,13 +354,15 @@ export function VideoCanvasWorkspace({ accountId, onUseAssets }: { accountId:str
             const task = tasks.find(item => item.id === clip.taskId);
             const maxTime = task?.input.duration && task.input.duration > 0 ? task.input.duration : 180;
             return <article className="video-canvas-clip" key={clip.taskId}>
-              {task?.results[0]?.url ? <video className="video-canvas-clip-preview" src={task.results[0].url} controls preload="metadata" playsInline /> : <div className="video-canvas-clip-preview video-canvas-clip-missing">视频不可用</div>}
+              {visible && task?.results[0]?.url ? <video className="video-canvas-clip-preview" src={task.results[0].url}
+                poster={`/workbench/volcano-video/tasks/${encodeURIComponent(task.id)}/poster`}
+                controls preload="none" playsInline /> : <div className="video-canvas-clip-preview video-canvas-clip-missing">视频不可用</div>}
               <div className="video-canvas-clip-details"><strong>片段 {String(index + 1).padStart(2, "0")}</strong><span>{task?.input.prompt?.slice(0, 100) || "任务不可访问"}</span><div className="video-canvas-clip-trim"><label>入点（秒）<input type="number" min="0" max={maxTime} step="0.1" value={clip.startSeconds} onChange={event => updateTimelineClip(index, "startSeconds", Number(event.target.value))} /></label><label>出点（秒）<input type="number" min="0.1" max={maxTime} step="0.1" value={clip.endSeconds} onChange={event => updateTimelineClip(index, "endSeconds", Number(event.target.value))} /></label><span>片段时长 {Math.max(0, clip.endSeconds - clip.startSeconds).toFixed(1)} 秒</span></div></div>
               <div className="video-canvas-clip-actions"><button type="button" disabled={index === 0 || Boolean(busy)} onClick={() => moveTimelineClip(index, -1)}>上移</button><button type="button" disabled={index === (active.clips || []).length - 1 || Boolean(busy)} onClick={() => moveTimelineClip(index, 1)}>下移</button><button type="button" disabled={Boolean(busy)} onClick={() => changeClips((active.clips || []).filter((_, at) => at !== index))}>移除</button></div>
             </article>;
           })}
         </div>}
-        <CanvasExports key={active.id} canvasId={active.id} disabled={!active.clips?.length || dirty || Boolean(busy)}
+        <CanvasExports key={active.id} canvasId={active.id} visible={visible} downloadButton={downloadButton} disabled={!active.clips?.length || dirty || Boolean(busy)}
           summary={`合计 ${(active.clips || []).reduce((total, clip) => total + clip.endSeconds - clip.startSeconds, 0).toFixed(1)} 秒${dirty ? " · 请先保存修改" : ""}`} />
       </section>
       <div className="video-canvas-toolbar"><label>添加素材 <select defaultValue="" onChange={event => { addNode("asset", event.target.value); event.target.value = ""; }}><option value="">选择素材</option>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}</select></label><label>添加任务 <select defaultValue="" onChange={event => { addNode("task", event.target.value); event.target.value = ""; }}><option value="">选择视频任务</option>{tasks.map(task => <option key={task.id} value={task.id}>{task.input.prompt.slice(0, 35) || task.id}</option>)}</select></label><span>拖动节点调整位置；点击两个节点的“连线”建立关系。</span></div>

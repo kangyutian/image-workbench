@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, Pause, X } from "lucide-react";
-import { InvalidVideoDownload, VideoDownload } from "./lib/volcanoVideoDownload";
-import type { VolcanoVideoTask } from "./lib/volcanoVideoApi";
+import { InvalidVideoDownload, VideoDownload, videoMediaPath } from "./lib/volcanoVideoDownload";
 
 type Job = { file: VideoDownload; controller?: AbortController };
 type Status = { percent: number; retrying?: boolean; message?: string; fallback?: boolean };
@@ -37,8 +36,8 @@ export function useVideoDownloads(account: string) {
     update(id, {percent: 0});
   }
 
-  async function start(id: string) {
-    const job: Job = jobs.current.get(id) || {file: new VideoDownload(id, account)};
+  async function start(id: string, filename: string, canvasId?: string) {
+    const job: Job = jobs.current.get(id) || {file: new VideoDownload(id, account, canvasId)};
     if (job.controller) return;
     const controller = new AbortController();
     job.controller = controller;
@@ -54,7 +53,7 @@ export function useVideoDownloads(account: string) {
         update(id, {percent, retrying});
       });
       controller.signal.throwIfAborted();
-      saveVideo(file, "seedance-" + id + ".mp4");
+      saveVideo(file, filename);
       jobs.current.delete(id);
       update(id, {percent: 0, message: "已交给浏览器保存"});
     } catch (error) {
@@ -72,20 +71,18 @@ export function useVideoDownloads(account: string) {
     }
   }
 
-  return function downloadButton(task: VolcanoVideoTask) {
-    const id = task.id;
-    const url = task.results[0].url;
-    const filename = "seedance-" + id + ".mp4";
-    const local = url === "/workbench/volcano-video/tasks/" + encodeURIComponent(id) + "/media";
-    const direct = <a className="secondary" href={local ? url + "?download=1" : url} download={filename}>
-      <Download size={15}/>浏览器下载</a>;
+  return function downloadButton(id: string, url: string, label = "下载视频", canvasId?: string) {
+    const filename = (canvasId ? "video-canvas-" : "seedance-") + id + ".mp4";
+    const local = url === videoMediaPath(id, canvasId);
+    const direct = <a key={id} className="secondary" href={local ? url + "?download=1" : url} download={filename}>
+      <Download size={15}/>{status[id]?.fallback ? "浏览器下载" : label}</a>;
     if (!local || typeof AbortSignal.any !== "function") return direct;
     const job = jobs.current.get(id);
     const state = status[id];
-    return <div className="video-download">
+    return <div key={id} className="video-download">
       {job?.controller
         ? <button className="secondary" type="button" onClick={() => job.controller?.abort()}><Pause size={15}/>暂停下载</button>
-        : <button className="secondary" type="button" onClick={() => void start(id)}><Download size={15}/>{job ? "继续下载" : "下载视频"}</button>}
+        : <button className="secondary" type="button" onClick={() => void start(id, filename, canvasId)}><Download size={15}/>{job ? "继续下载" : label}</button>}
       {job && <>
         <progress aria-label="视频下载进度" value={state?.percent || 0} max={100}/>
         <span>{state?.percent || 0}%</span>

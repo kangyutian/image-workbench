@@ -10,6 +10,11 @@ type Progress = (percent: number, retrying: boolean) => void;
 
 export class InvalidVideoDownload extends Error {}
 
+export function videoMediaPath(id: string, canvasId?: string) {
+  const collection = canvasId ? "canvases/" + encodeURIComponent(canvasId) + "/exports" : "tasks";
+  return "/workbench/volcano-video/" + collection + "/" + encodeURIComponent(id) + "/media";
+}
+
 // In-memory only. Each part retains its own cursor, even if a stream ends
 // inside the requested range. Only join parts from the same file version.
 export class VideoDownload {
@@ -20,8 +25,8 @@ export class VideoDownload {
   private requestBytes = PART_BYTES;
   private parts: Part[] = [{next: 0, end: FIRST_BYTES - 1, chunks: []}];
 
-  constructor(id: string, private account: string) {
-    this.url = "/workbench/volcano-video/tasks/" + encodeURIComponent(id) + "/media?download=1";
+  constructor(id: string, private account: string, canvasId?: string) {
+    this.url = videoMediaPath(id, canvasId) + "?download=1";
   }
 
   async run(cancel: AbortSignal, report: Progress) {
@@ -96,13 +101,15 @@ export class VideoDownload {
       const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("content-range") || "");
       const etag = response.headers.get("etag");
       const total = Number(range?.[3]);
-      const end = Math.min(requestedEnd, total - 1);
+      // The proxy may cap a range. Validate the returned slice, then request
+      // the rest of this part starting at the first byte we still need.
+      const end = Number(range?.[2]);
       const length = response.headers.get("content-length");
       if (response.status !== 206 || !response.body || !range || !etag?.startsWith('"') ||
           !/^video\/mp4\b/i.test(response.headers.get("content-type") || "") ||
           !Number.isSafeInteger(total) || total < 1 || total > MAX_BYTES ||
           (this.etag && (etag !== this.etag || this.total !== total)) ||
-          Number(range[1]) !== part.next || Number(range[2]) !== end || end < part.next ||
+          Number(range[1]) !== part.next || end > requestedEnd || end >= total || end < part.next ||
           (length !== null && Number(length) !== end - part.next + 1)) {
         throw new InvalidVideoDownload("无法核对文件版本或下载位置，请重新下载。");
       }

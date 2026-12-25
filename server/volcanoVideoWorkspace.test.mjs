@@ -196,6 +196,11 @@ browserTest("personal history loads covers only, retries a failed range and save
   assert.equal(posts.length,0);
   await play.click();
   assert.match(await page.locator(".my-video-preview video").getAttribute("src"),/task-1\/media\?v=/);
+  await button("视频画布").click();
+  await page.locator(".my-video-preview video").waitFor({state:"detached"});
+  await button("视频生成").click();
+  await play.waitFor();
+  assert.equal(await page.locator(".my-video-preview video").count(),0);
 });
 
 browserTest("download progress survives filtering and pause, and is discarded on account switch", async t => {

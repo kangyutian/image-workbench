@@ -81,11 +81,16 @@ async function downloadVideo(source, path, { fetchImpl, lookupImpl, maxBytes, ti
   let offset = 0;
   let validator = "";
   let total = null;
+  let sourceUrl;
+  let failures = 0;
   try {
-    for (let attempt = 0; attempt < 5; attempt++) {
+    // A CDN may satisfy an open-ended Range with several smaller responses.
+    // Bound even successful requests against pathological one-byte ranges.
+    for (let requests = 0; failures < 5 && requests < 16_384; requests++) {
       if (deadline.aborted) break;
-      if (attempt) await delay(retryDelayMs * 2 ** (attempt-1), undefined, {signal:deadline}).catch(()=>{});
+      if (failures) await delay(retryDelayMs * 2 ** (failures-1), undefined, {signal:deadline}).catch(()=>{});
       if (deadline.aborted) break;
+      failures++;
       // Append only when the server can verify that the object has not changed.
       const resume = offset > 0 && validator && (total === null || offset < total);
       const headers = { "Accept-Encoding":"identity" };
@@ -98,7 +103,8 @@ async function downloadVideo(source, path, { fetchImpl, lookupImpl, maxBytes, ti
       const timer = setTimeout(()=>idle.abort(),idleTimeoutMs);
       let response;
       try {
-        let url = source;
+        sourceUrl ||= await safeResultUrl(source, lookupImpl);
+        let url = sourceUrl;
         for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
           response = await fetchImpl(url, { headers, redirect:"manual", signal });
           if (![301,302,303,307,308].includes(response.status)) break;
@@ -122,7 +128,8 @@ async function downloadVideo(source, path, { fetchImpl, lookupImpl, maxBytes, ti
           const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("content-range") || "");
           const size = Number(range?.[3]);
           end = Number(range?.[2]) + 1;
-          if (!resume || !range || Number(range[1]) !== offset || end <= offset || end > size ||
+          if (!resume || !range || !Number.isSafeInteger(size) || !Number.isSafeInteger(end) ||
+              Number(range[1]) !== offset || end <= offset || end > size ||
               (total !== null && size !== total) || (length !== null && offset + length !== end) ||
               (identity && identity !== validator)) throw new Error("视频续传数据不一致，请恢复结果。");
           total = size;
@@ -146,6 +153,7 @@ async function downloadVideo(source, path, { fetchImpl, lookupImpl, maxBytes, ti
           }
         }
         if (offset && (total === null || offset === total)) return;
+        if (response.status === 206 && offset === end) failures = 0;
       } catch (err) {
         const code = err.cause?.code || err.code || "";
         if (!signal.aborted && !/^(terminated|fetch failed|socket hang up)$/i.test(err.message) &&
@@ -179,7 +187,6 @@ export function createVolcanoVideoResultStore({
   return async function storeResult(taskId, sourceUrl) {
     const id = String(taskId || "");
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new Error("Invalid video task ID.");
-    const url = await safeResultUrl(sourceUrl, lookupImpl);
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const destination = join(root, `${id}.mp4`);
     const mediaUrl = `/workbench/volcano-video/tasks/${encodeURIComponent(id)}/media`;
@@ -195,7 +202,7 @@ export function createVolcanoVideoResultStore({
       const temporary = join(root, `${id}.${process.pid}.${Date.now()}.download.tmp`);
       const compatible = join(root, `${id}.${process.pid}.${Date.now()}.compatible.tmp`);
       try {
-        await downloadVideo(url, temporary, {fetchImpl,lookupImpl,maxBytes,timeoutMs,idleTimeoutMs,retryDelayMs});
+        await downloadVideo(sourceUrl, temporary, {fetchImpl,lookupImpl,maxBytes,timeoutMs,idleTimeoutMs,retryDelayMs});
         const transcoded = await prepareVideo(temporary, compatible, timeoutMs);
         const source = transcoded ? compatible : temporary;
         if (statSync(source).size > maxBytes) throw new Error("Browser-compatible Seedance video exceeds the local storage size limit.");

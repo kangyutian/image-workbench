@@ -138,6 +138,9 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const { model, prompt, ratio, resolution, duration, generateAudio, referenceImages, references } = editor;
   const [templates, setTemplates] = useState<VideoTemplate[]>([]);
   const [view, setView] = useState<"create" | "canvas" | "usage">("create");
+  useEffect(() => {
+    if (view !== "create") setPlayingTask("");
+  }, [view]);
   const [canvasOpened, setCanvasOpened] = useState(false);
   const [readingImage, setReadingImage] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -500,8 +503,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       const url = asset?.url || reference.url;
       return <div className="volcano-video-image-preview" key={`${reference.assetId || reference.url}-${index}`}>
         {url && type === "image" && <img src={url} alt={reference.fileName || "参考图片"} />}
-        {url && type === "video" && <video src={url} preload="metadata" controls />}
-        {url && type === "audio" && <audio src={url} preload="metadata" controls />}
+        {view === "create" && url && type === "video" && <video src={url} preload="none" controls />}
+        {view === "create" && url && type === "audio" && <audio src={url} preload="none" controls />}
         <div><strong>{label}：{reference.fileName || asset?.name || "外部链接"}</strong>
           <span>{!url ? "无法预览，请刷新素材列表或重新上传" : asset?.durationSeconds ? `${asset.durationSeconds.toFixed(1)} 秒` : "已加入参考"}</span>
         </div>
@@ -563,7 +566,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       {onManageKeys && <button type="button" onClick={onManageKeys}>管理密钥</button>}
       {adminUsage && <button type="button" aria-pressed={view === "usage"} onClick={() => setView("usage")}>账号用量</button>}
     </nav>
-    {canvasOpened && <div hidden={view !== "canvas"}><VideoCanvasWorkspace accountId={draftScope} onUseAssets={useCanvasAssets} /></div>}
+    {canvasOpened && <div hidden={view !== "canvas"}><VideoCanvasWorkspace visible={view === "canvas"} accountId={draftScope} onUseAssets={useCanvasAssets} /></div>}
     {view === "usage" && adminUsage}
 
     <div className="volcano-video-create" hidden={view !== "create"}>
@@ -732,7 +735,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
               {task.missingReferences && !task.submissionUncertain && <button className="secondary" type="button" disabled={locked} onClick={() => reuseSettings(task)}>复用提示词和参数</button>}
               {task.submissionUncertain && !task.reviewClosedAt && <button className="secondary" type="button" disabled={!!busyTaskId} onClick={() => void reconcile(task.id)}><RefreshCw size={15} />核对上游状态</button>}
               {canRetryOrResume(task) && <button className="secondary" type="button" disabled={busyTaskId === task.id || (!task.resumeAvailable && activeTasks)} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
-              {task.results[0]?.url && downloadButton(task)}
+              {task.results[0]?.url && downloadButton(task.id, task.results[0].url)}
             </div>
           </div>
           {task.results[0]?.url ? <figure className="my-video-preview">
