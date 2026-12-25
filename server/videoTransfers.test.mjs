@@ -99,7 +99,7 @@ test("real HTTP upload repeats only the lost part and final receipt, without dup
 test("manual retry keeps only the unacknowledged range and never changes the upload ID", async t=>{
   const file=new File([Buffer.alloc(300*1024)],"clip.mp4",{type:"video/mp4"});
   const calls=[];
-  t.mock.method(globalThis,"setTimeout",fn=>{queueMicrotask(fn);return 0;});
+  // Leave real timers in place: Node's HTTP client also schedules connection cleanup here.
   t.mock.method(globalThis,"fetch",async (url,init)=>{
     calls.push([url,init.headers["content-range"]]);
     if(calls.length===1)return Response.json({next:256*1024});
