@@ -102,7 +102,8 @@ const RATIO_LABELS: Record<string, string> = {
   "21:9": "21:9 宽银幕",
 };
 
-function statusLabel({status, providerStatus}: VolcanoVideoTask) {
+function statusLabel({status, providerStatus, submissionUncertain, reviewClosedAt}: VolcanoVideoTask) {
+  if (submissionUncertain) return reviewClosedAt ? "已人工核对" : "待核对";
   if (providerStatus === "succeeded" || providerStatus === "completed") {
     if (status === "running" || status === "queued") return "已生成 · 保存中";
     if (status === "error") return "已生成 · 保存失败";
@@ -141,7 +142,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const [busyTaskId, setBusyTaskId] = useState("");
   const [checkResult, setCheckResult] = useState<{ id: string; message: string; failed?: boolean } | null>(null);
   const [error, setError] = useState("");
-  const [historyFilter, setHistoryFilter] = useState<"all" | "active" | "done" | "error">("all");
+  const [historyFilter, setHistoryFilter] = useState<"all" | "active" | "done" | "error" | "uncertain">("all");
   const [hasLoadedTasks, setHasLoadedTasks] = useState(false);
   const [assetChoices, setAssetChoices] = useState<LibraryAsset[]>([]);
   const [assetError, setAssetError] = useState("");
@@ -153,8 +154,12 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
 
   const activeTasks = useMemo(() => tasks.some((task) => task.status === "queued" || task.status === "running"), [tasks]);
   const activeTaskCount = tasks.filter((task) => task.status === "queued" || task.status === "running").length;
-  const visibleTasks = tasks.filter((task) => historyFilter === "all"
-    || (historyFilter === "active" ? task.status === "queued" || task.status === "running" : task.status === historyFilter));
+  const visibleTasks = tasks.filter(task => {
+    if (historyFilter === "all") return true;
+    if (historyFilter === "active") return task.status === "queued" || task.status === "running";
+    if (task.submissionUncertain && !task.reviewClosedAt) return historyFilter === "uncertain";
+    return task.status === historyFilter;
+  });
   const modelInfo = capabilities?.models.find((item) => item.id === model);
   const fallbackMaxDuration = model.startsWith("doubao-seedance-2.5") ? 30 : 15;
   const maxImages = modelInfo?.maxImages ?? 9;
@@ -692,7 +697,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
           {capabilities?.teamGallery && <button className="secondary video-section-link" type="button"
             onClick={() => jumpToVideos("team-videos")}><ArrowDown size={15}/>查看团队成片</button>}
           <select aria-label="筛选任务状态" value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value as typeof historyFilter)}>
-            <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="error">失败或待恢复</option>
+            <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="uncertain">提交待核对</option><option value="error">失败或待恢复</option>
           </select>
           <button className="icon-button" type="button" title="刷新任务" aria-label="刷新任务" onClick={() => void refreshTasks().catch((cause) => setError(cause instanceof Error ? cause.message : "刷新失败。"))}><RefreshCw size={17} /></button>
         </div>
@@ -700,18 +705,20 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       {loading ? <div className="volcano-video-empty"><Loader2 className="spin" size={20} />正在载入任务</div> : !visibleTasks.length ? <div className="volcano-video-empty"><Video size={25} /><strong>{!hasLoadedTasks ? "任务记录暂不可用" : tasks.length ? "此状态下暂无任务" : "还没有官方视频任务"}</strong></div> : <div className="volcano-video-task-list">
         {visibleTasks.map((task) => <article className="panel volcano-video-task" key={task.id}>
           <div className="volcano-video-task-info">
-            <div className="volcano-video-task-meta"><span className={`status-pill status-${task.status === "done" ? "done" : task.status === "error" ? "error" : task.status === "cancelled" ? "cancelled" : "running"}`}>{statusLabel(task)}</span><strong>{capabilities?.models.find(model => model.id === task.input.model)?.label || task.input.model}</strong><time>{formatDate(task.createdAt)}</time></div>
+            <div className="volcano-video-task-meta"><span className={`status-pill status-${task.submissionUncertain ? "queued" : task.status}`}>{statusLabel(task)}</span><strong>{capabilities?.models.find(model => model.id === task.input.model)?.label || task.input.model}</strong><time>{formatDate(task.createdAt)}</time></div>
             <p className="volcano-video-task-prompt">{task.input.prompt}</p>
             {!!task.input.referenceImages?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />参考图片：{task.input.referenceImages.map(image => image.fileName || "已上传").join("、")}</p>}
             {!!task.input.references?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />引用素材：{task.input.references.map(reference => `${reference.type === "image" ? "图片" : reference.type === "video" ? "视频" : "音频"} · ${reference.fileName || "外部链接"}`).join("、")}</p>}
             {task.input.firstFrameImage && <p className="volcano-video-task-image"><ImagePlus size={14} />首帧图片：{task.input.firstFrameImage.fileName || "已上传"}</p>}
             <span className="volcano-video-task-settings">{RATIO_LABELS[task.input.ratio] || task.input.ratio} · {task.input.duration === -1 ? "智能时长" : `${task.input.duration} 秒`} · {task.input.resolution} · {task.input.generateAudio ? "有声" : "无声"}</span>
-            {task.error && <p className="volcano-video-task-error">{task.error}</p>}
+            {task.error && !task.submissionUncertain && <p className="volcano-video-task-error">{task.error}</p>}
             {task.reviewClosedAt && <p className="volcano-video-task-warning">管理员已于 {new Date(task.reviewClosedAt).toLocaleString("zh-CN")} 人工核对。未重新提交。</p>}
-            {task.submissionUncertain && !task.reviewClosedAt && <p className="volcano-video-task-warning">上游提交结果未确认，可能已计费，请勿重复提交。核对上游状态不会创建新任务。仍未确认时请联系管理员核对任务编号 {task.id}。</p>}
+            {task.submissionUncertain && !task.reviewClosedAt && <p className="volcano-video-task-warning">
+              {task.error || "尚未确认上游是否接单。"} 可能已计费，请勿重复提交。核对只查询原任务。任务编号 {task.id}
+            </p>}
             {task.missingReferences && !task.submissionUncertain && <p className="volcano-video-task-warning">原参考素材已过期或不可访问。{task.resumeAvailable ? "恢复已有结果无需重新上传。" : "请复用提示词和参数并重新上传素材。"}</p>}
             {checkResult?.id === task.id && <p role={checkResult.failed ? "alert" : "status"}>{checkResult.message}</p>}
-            {task.warning && <p className="volcano-video-task-warning">{task.warning}</p>}
+            {task.warning && !task.submissionUncertain && <p className="volcano-video-task-warning">{task.warning}</p>}
             <TaskUsage task={task} canSeeCosts={canSeeCosts} />
             <div className="volcano-video-task-actions">
               {task.status === "done" && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void saveTemplate(task)}>保存为样片</button>}

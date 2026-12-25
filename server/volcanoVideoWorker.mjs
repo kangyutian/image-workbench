@@ -79,6 +79,7 @@ export async function runVolcanoVideoTask({
   patchTask,
   storeResult,
   safetyIdentifier,
+  findExistingSubmission,
   loadFirstFrameDataUrl = async () => "",
   resolveReferenceUrl = async (reference) => reference?.url || "",
   payloadFor = volcanoVideoPayloadFor,
@@ -122,9 +123,9 @@ export async function runVolcanoVideoTask({
     let payload;
     try {
       const firstFrameDataUrl = localTask.input?.firstFrameImage
-        ? await loadFirstFrameDataUrl(localTask.input.firstFrameImage)
+        ? await loadFirstFrameDataUrl(localTask.input.firstFrameImage, 0)
         : "";
-      const referenceDataUrls = await Promise.all((localTask.input?.referenceImages || []).map(loadFirstFrameDataUrl));
+      const referenceDataUrls = await Promise.all((localTask.input?.referenceImages || []).map((image, index) => loadFirstFrameDataUrl(image, index + 1)));
       const resolvedReferences = await Promise.all((localTask.input?.references || []).map((reference) => resolveReferenceUrl(reference, localTask)));
       payload = payloadFor(localTask.input, safetyIdentifier, firstFrameDataUrl, referenceDataUrls, resolvedReferences);
     } catch (error) {
@@ -139,10 +140,28 @@ export async function runVolcanoVideoTask({
       return makeReport(localTask);
     }
 
+    let submissionError;
     try {
       firstResponse = await client.createTask(payload);
     } catch (error) {
-      const uncertain = !isSubmissionRejection(error);
+      submissionError = error;
+    }
+
+    providerTaskId = firstResponse?.id ?? firstResponse?.task_id;
+    const uncertain = !providerTaskId && !isSubmissionRejection(submissionError);
+    // A timeout can lose a receipt after the provider has already accepted the task.
+    // Only query the original channel. Never issue another create request here.
+    if (uncertain && localTask.submissionTag && findExistingSubmission && !isLocallyCancelled(await refreshTask())) {
+      try {
+        providerTaskId = await findExistingSubmission(localTask, client);
+        if (providerTaskId) {
+          firstResponse = null;
+          queryImmediately = true;
+        }
+      } catch { /* Keep the original submission error and the manual check action. */ }
+    }
+    if (!providerTaskId && submissionError) {
+      const error = submissionError;
       const statusCode = Number(error?.statusCode);
       const providerCode = String(error?.providerCode || "").trim();
       const diagnostic = [Number.isInteger(statusCode) && statusCode >= 100 ? `HTTP ${statusCode}` : "", providerCode].filter(Boolean).join(" · ");
@@ -156,14 +175,14 @@ export async function runVolcanoVideoTask({
       return makeReport(localTask);
     }
 
-    providerTaskId = firstResponse?.id ?? firstResponse?.task_id;
     if (!providerTaskId) {
       await patch({
         ...providerFields(firstResponse, "queued"),
         status: "error",
-        error: "Seedance accepted the submission but did not return a provider task ID.",
+        error: "未收到上游任务编号，暂时无法确认是否接单。",
         warning: AMBIGUOUS_SUBMISSION_WARNING,
         submissionUncertain: true,
+        retryable: false,
       });
       return makeReport(localTask);
     }

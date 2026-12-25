@@ -13,6 +13,7 @@ import {
   cleanupStagedImageFiles,
   cleanupStagedImages,
   fileForStagedMedia,
+  safeStagedPath,
   publicTask,
   purgeExpiredStagedUploads,
   stageImagesLocally,
@@ -66,7 +67,7 @@ import { createVolcanoAccountKeyStore } from "./server/volcanoVideoAccountKeys.m
 import { createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
 import { createVideoGallery, galleryPoster } from "./server/volcanoVideoGallery.mjs";
 import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } from "./server/assetLibrary.mjs";
-import { createSignedAssetUrl, verifySignedAssetToken } from "./server/assetAccess.mjs";
+import { createSignedAssetUrl, createSignedVideoImageUrl, verifySignedAssetToken, verifySignedVideoImage } from "./server/assetAccess.mjs";
 import { VideoTemplateStore } from "./server/videoTemplates.mjs";
 import { VideoCanvasStore, validateCanvasClips, validateCanvasGraph } from "./server/videoCanvas.mjs";
 import { recoverSuites, restoreExports, cleanupExports, matchingSubmission } from "./server/restartRepair.mjs";
@@ -1629,13 +1630,26 @@ async function executeVolcanoVideoTask(task) {
     return await runVolcanoVideoTask({
       task,
       client: volcanoVideoClient(task),
+      findExistingSubmission: isCmeVolcanoCredential(task.volcanoCredential) ? async (pending, client) => {
+        const { items } = await client.recentTasks();
+        const current = taskStore.get(pending.id);
+        if (!current || current.submissionTag !== pending.submissionTag || current.providerTaskId || current.reviewClosedAt) return null;
+        volcanoKeyForTask(current);
+        return matchingSubmission(current, items, taskStore.list());
+      } : undefined,
       payloadFor: (input, identifier, firstFrame, images, references) => volcanoVideoPayloadFor(input, identifier, firstFrame, images, references, volcanoModelsForCredential(task.volcanoCredential)),
       getTask: (id) => taskStore.get(id),
       patchTask: (id, changes) => patchTaskAndUsage(id, changes, ["done", "error"].includes(changes.status)),
       storeResult: storeVolcanoVideoResult,
       safetyIdentifier: task.submissionTag || createHash("sha256").update(String(task.accountId || task.owner || task.id)).digest("hex"),
-      loadFirstFrameDataUrl: (image) => {
+      loadFirstFrameDataUrl: (image, slot) => {
         if (!image?.stagedPath) return "";
+        const baseUrl = process.env.WORKBENCH_PUBLIC_BASE_URL;
+        if (isCmeVolcanoCredential(task.volcanoCredential) && baseUrl && task.submissionTag) {
+          const file = safeStagedPath(image.stagedPath, stagedImagesRoot);
+          if (!existsSync(file) || statSync(file).size !== Number(image.size)) throw new Error("原图已过期或不完整，请重新上传。");
+          return createSignedVideoImageUrl(task, slot, { baseUrl, secret: sessionSecret() });
+        }
         const staged = fileForStagedMedia(image, { root: stagedImagesRoot });
         return imageBufferDataUrl(staged.buffer, staged.mimeType);
       },
@@ -2272,6 +2286,9 @@ async function reconcileVideoSubmission(res, owner, id) {
     if (!current?.submissionUncertain || current.reviewClosedAt || current.providerTaskId) return sendJson(res,409,{message:"任务状态已更新，请刷新。"});
     volcanoKeyForTask(current);
     const providerTaskId = matchingSubmission(current, items, taskStore.list());
+    if (!providerTaskId && Array.isArray(items) && !items.some(item => item?.safety_identifier === current.submissionTag)) {
+      return sendJson(res,409,{message:"上游近期记录中暂未找到这次提交。请稍后再次核对，或让管理员按提交时间核对账单。"});
+    }
     if (!providerTaskId) return sendJson(res,409,{message:manual});
     const recovered = patchTaskAndUsage(id, {providerTaskId, status:"queued",submissionUncertain:false,error:"",warning:"",resumeAvailable:true});
     taskScheduler.enqueue(recovered);
@@ -2664,16 +2681,33 @@ async function handleAssetUpload(req, res, actor, { videoReference = false } = {
 }
 
 function handleAssetMedia(req, res, actor, asset) {
+  sendMediaFile(req, res, join(assetFilesRoot, asset.id), asset.mimeType);
+}
+
+function sendMediaFile(req, res, path, mimeType) {
   try {
-    const path = join(assetFilesRoot, asset.id);
     const size = statSync(path).size;
     const match = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
     const start = match ? Number(match[1]) : 0;
     const end = match && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
     if ((req.headers.range && !match) || start >= size || end < start) { res.writeHead(416, { "content-range": `bytes */${size}` }); res.end(); return; }
-    res.writeHead(match ? 206 : 200, { "content-type": asset.mimeType, "content-length": end - start + 1, "accept-ranges": "bytes", "cache-control": "private, no-store", "x-content-type-options": "nosniff", ...(match ? { "content-range": `bytes ${start}-${end}/${size}` } : {}) });
-    createReadStream(path, { start, end }).pipe(res);
+    res.writeHead(match ? 206 : 200, { "content-type": mimeType, "content-length": end - start + 1, "accept-ranges": "bytes", "cache-control": "private, no-store", "x-content-type-options": "nosniff", ...(match ? { "content-range": `bytes ${start}-${end}/${size}` } : {}) });
+    if (req.method === "HEAD") return res.end();
+    const stream = createReadStream(path, { start, end });
+    stream.on("error", () => res.destroy());
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
   } catch { sendJson(res, 404, { message: "素材文件不存在。" }); }
+}
+
+function handleProviderVideoImage(req, res) {
+  const url = new URL(req.url, "http://localhost");
+  const match = url.pathname.match(/^\/(?:workbench\/)?_provider\/video-images\/([\w-]{1,100})\/(0|[1-9]\d?)$/);
+  const image = match && verifySignedVideoImage(taskStore.get(match[1]), Number(match[2]), url.searchParams.get("token"), { secret: sessionSecret() });
+  if (!image) return sendJson(res, 404, { message: "图片链接无效或已过期。" });
+  try {
+    sendMediaFile(req, res, safeStagedPath(image.stagedPath, stagedImagesRoot), image.mimeType);
+  } catch { sendJson(res, 404, { message: "图片不存在。" }); }
 }
 
 function handleProviderAssetMedia(req, res) {
@@ -3245,6 +3279,11 @@ const httpServer = createServer((req, res) => {
       "access-control-allow-headers": "authorization,content-type,x-upload-token",
     });
     res.end();
+    return;
+  }
+
+  if (["GET", "HEAD"].includes(req.method) && /^\/(?:workbench\/)?_provider\/video-images\//.test(req.url)) {
+    handleProviderVideoImage(req, res);
     return;
   }
 

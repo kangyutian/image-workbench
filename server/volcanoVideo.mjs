@@ -172,20 +172,27 @@ export function validateVolcanoVideoInput(input = {}, referenceVideoDurations = 
   return errors;
 }
 
+function validStagedImageUrl(url, models) {
+  if (typeof url !== "string") return false;
+  if (/^data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(url)) return true;
+  // Only server-resolved MoMA images may use the temporary provider route.
+  return models === CME_VIDEO_MODELS && /^https:\/\/[a-z0-9.-]+(?::\d+)?\/workbench\/_provider\/video-images\/[\w-]+\/\d{1,2}\?token=[\w-]+\.[\w-]+$/i.test(url);
+}
+
 export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstFrameDataUrl = "", referenceDataUrls = [], resolvedReferences = [], models = VOLCANO_VIDEO_MODELS) {
   const normalized = normalizeVolcanoVideoInput(input);
   const errors = validateVolcanoVideoInput(input, null, models);
   if (errors.length) throw new Error(errors[0]);
   const apiModelId = models[normalized.model].apiModelId;
   if (normalized.firstFrameImage && !firstFrameDataUrl) throw new Error("首帧图片暂时不可用，请重新上传后再试。");
-  if (firstFrameDataUrl && !/^data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(firstFrameDataUrl)) {
+  if (firstFrameDataUrl && !validStagedImageUrl(firstFrameDataUrl, models)) {
     throw new Error("首帧图片数据无效，请重新上传后再试。");
   }
   const content = normalized.prompt ? [{ type: "text", text: normalized.prompt }] : [];
   if (firstFrameDataUrl) {
     content.push({ type: "image_url", image_url: { url: firstFrameDataUrl }, role: "first_frame" });
   }
-  if ((normalized.referenceImages || []).length !== referenceDataUrls.length || referenceDataUrls.some(url => !/^data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+$/i.test(url))) throw new Error("参考图片数据无效，请重新上传。");
+  if ((normalized.referenceImages || []).length !== referenceDataUrls.length || referenceDataUrls.some(url => !validStagedImageUrl(url, models))) throw new Error("参考图片数据无效，请重新上传。");
   for (const url of referenceDataUrls) content.push({ type: "image_url", image_url: { url }, role: "reference_image" });
   const references = normalized.references || [];
   if (references.length !== resolvedReferences.length) throw new Error("参考素材数据不完整，请重新选择素材后再试。");
@@ -232,10 +239,10 @@ export function createVolcanoVideoClient({
   const base = endpoint.toString().replace(/\/$/, "");
 
   function redactKey(value) {
-    return typeof value === "string" ? value.replaceAll(key, "[redacted]") : value;
+    return typeof value === "string" ? value.replaceAll(key, "[redacted]").replace(/([?&]token=)[\w.-]+/gi, "$1[redacted]") : value;
   }
 
-  async function request(path, { method = "GET", body } = {}) {
+  async function request(path, { method = "GET", body, deadlineMs = timeoutMs } = {}) {
     const encoded = body === undefined ? undefined : JSON.stringify(body);
     const timings = { start: Date.now() };
     let response, payload;
@@ -243,11 +250,14 @@ export function createVolcanoVideoClient({
       response = await fetchImpl(base + TASKS_PATH + path, {
         method, headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
         ...(encoded === undefined ? {} : { body: encoded }),
-        signal: AbortSignal.timeout(timeoutMs), redirect: "error", timings,
+        signal: AbortSignal.timeout(deadlineMs), redirect: "error", timings,
       });
       payload = await response.json().catch(() => ({}));
     } catch (error) {
-      if (["AbortError","TimeoutError"].includes(error.name)) throw new Error("视频渠道请求超时（" + Math.round(timeoutMs/1000) + " 秒），请先核对上游任务记录。");
+      if (["AbortError","TimeoutError"].includes(error.name)) {
+        const stage = method !== "POST" ? "查询上游状态" : timings.connectedMs != null && timings.uploadedMs == null ? "向上游传输素材" : "等待上游提交回执";
+        throw new Error(stage + "超时（" + Math.round(deadlineMs/1000) + " 秒）。");
+      }
       throw error;
     } finally {
       if (method === "POST") {
@@ -270,7 +280,7 @@ export function createVolcanoVideoClient({
   }
 
   return Object.freeze({
-    recentTasks: () => request("?page_size=100"),
+    recentTasks: () => request("?page_size=100", { deadlineMs: Math.min(timeoutMs, 15_000) }),
     createTask: (body) => request("", { method: "POST", body }),
     getTask: (id) => request(`/${encodeURIComponent(String(id))}`),
     deleteTask: (id) => request(`/${encodeURIComponent(String(id))}`, { method: "DELETE" }),

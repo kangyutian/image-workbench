@@ -24,7 +24,7 @@ function safeTaskDirectory(taskId, root) {
   return resolve(root, id);
 }
 
-function safeStagedPath(stagedPath, root) {
+export function safeStagedPath(stagedPath, root) {
   const base = resolve(root);
   const target = resolve(base, String(stagedPath || ""));
   const fromBase = relative(base, target);

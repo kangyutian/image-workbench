@@ -315,11 +315,16 @@ browserTest("a partial upload failure keeps already staged media across reload",
 browserTest("missing references require new uploads and uncertain tasks have no blind retry", async t => {
   const { page, prompt, button, upload, posts } = await setup(t, { tasks: [
     { ...task, status: "error", missingReferences: true, input: { ...settings, referenceImages: [{ fileName: "expired.png" }] } },
-    { ...task, id: "task-2", status: "error", submissionUncertain: true },
+    { ...task, id: "task-2", status: "error", submissionUncertain: true, warning: "上游是否已接单还不确定。" },
   ] });
   await page.locator(".volcano-video-task").first().waitFor();
   assert.equal(await button("重试").count(), 0);
   await page.getByText(/请勿重复提交/).waitFor();
+  assert.equal(await page.getByText("待核对", { exact:true }).count(), 1);
+  await page.getByLabel("筛选任务状态").selectOption("uncertain");
+  assert.equal(await page.locator(".volcano-video-task").count(), 1);
+  assert.equal(await page.locator(".volcano-video-task-warning").count(), 1);
+  await page.getByLabel("筛选任务状态").selectOption("all");
   await button("复用提示词和参数").click();
   assert.equal(await prompt.inputValue(), "原提示");
   assert.equal(await button("开始生成").isDisabled(), true);

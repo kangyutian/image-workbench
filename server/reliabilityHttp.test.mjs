@@ -9,6 +9,8 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { TaskScheduler } from "./taskScheduler.mjs";
+import { WorkbenchDatabase } from "./workbenchDatabase.mjs";
+import { createSignedVideoImageUrl } from "./assetAccess.mjs";
 
 test("round robin includes suites even during a stream of images and videos", () => {
   const queue = new TaskScheduler({run:async()=>{}});
@@ -73,11 +75,40 @@ test("real HTTP project uploads, restart recovery, missing assets, default permi
   assert.deepEqual(created.user.modules,[]);
   assert.equal((await request("/admin/users",{username:"second",password,modules:["invalid"]})).status,400);
   await stop();
+  const original = Buffer.from(dataUrl.split(",")[1], "base64");
+  const reference = { stagedPath: "test-upload/1.png", mimeType: "image/png", size: original.length, stagedUploadId: "test-upload" };
+  mkdirSync(join(root, "data/staged-images/test-upload"), { recursive: true });
+  writeFileSync(join(root, "data/staged-images", reference.stagedPath), original);
+  const localTask = {
+    id: "local-image-test", status: "error", kind: "video", owner: "testuser", accountId: created.user.accountId,
+    createdAt: new Date().toISOString(), submissionTag: "a".repeat(64), volcanoCredential: { provider: "cme" },
+    input: { provider: "volcano-official", referenceImages: [reference] }, results: [],
+  };
+  const db = new WorkbenchDatabase(join(root, "data/workbench.sqlite"));
+  db.collection("tasks.json", "id", () => ({ items: [] })).put(localTask);
+  db.collection("usage", "taskId", () => ({ items: [] })).put({
+    taskId: localTask.id, owner: localTask.owner, accountId: localTask.accountId, provider: localTask.input.provider, createdAt: localTask.createdAt, status: localTask.status,
+  });
+  db.close();
   const file=join(root,"data/video-remixes.json");
   const saved=JSON.parse(readFileSync(file));
   saved.projects[0].status="analyzing";
   writeFileSync(file,JSON.stringify(saved));
   await start();
+  const signed = new URL(createSignedVideoImageUrl(localTask, 1, { baseUrl:"https://example.com", secret:password }));
+  const local = "http://127.0.0.1:" + port + signed.pathname + signed.search;
+  const full = await fetch(local);
+  assert.equal(full.status, 200);
+  assert.match(full.headers.get("cache-control"), /no-store/);
+  assert.equal(full.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()), original);
+  const head = await fetch(local.replace("/workbench/", "/"), { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(Number(head.headers.get("content-length")), original.length);
+  const partial = await fetch(local, { headers: { Range: "bytes=2-6" } });
+  assert.equal(partial.status, 206);
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()), original.subarray(2,7));
+  for (const bad of [local.split("?")[0], local + "x", local.replace("/1?", "/0?")]) assert.equal((await fetch(bad)).status,404);
   const resumed=(await request(base+"/"+project.id)).project;
   assert.equal(resumed.status,"error");
   assert.match(resumed.analysisError,/中断/);
