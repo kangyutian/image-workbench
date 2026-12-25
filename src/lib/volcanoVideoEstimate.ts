@@ -3,6 +3,8 @@ import type { VolcanoVideoCapabilities } from "./volcanoVideoApi";
 import type { VideoDraft, VideoReference } from "./volcanoVideoDrafts";
 
 export type VideoEstimate = { minMicroCny: number; maxMicroCny: number };
+type VideoQuote = VideoEstimate & { minTokens: number; maxTokens: number; ratePerMillionMicroCny: number };
+const outputFps = 24;
 
 // Seedance output sizes for landscape/portrait, 4:3/3:4, square and ultrawide.
 // https://docs.volcengine.com/docs/ark/create-video-generation-task-api
@@ -25,7 +27,7 @@ export function referenceVideoDurations(references: VideoReference[], assets: Li
   });
 }
 
-export function estimateVideo(draft: VideoDraft, caps: VolcanoVideoCapabilities, assets: LibraryAsset[]): VideoEstimate | null {
+export function estimateVideo(draft: VideoDraft, caps: VolcanoVideoCapabilities, assets: LibraryAsset[]): VideoQuote | null {
   const { model, resolution, duration, ratio, references } = draft;
   const pricing = caps.estimatePricing;
   const info = caps.models.find(item => item.id === model);
@@ -42,18 +44,16 @@ export function estimateVideo(draft: VideoDraft, caps: VolcanoVideoCapabilities,
   }
   if (seconds > (info.maxTotalReferenceVideoDuration ?? info.maxDuration)) return null;
 
-  // Preview only. Observed MoMA usage includes the first frame at 24 fps.
-  // Approximate the minimum billable input for short clips and round the
-  // combined reference duration. Reports always use provider completion_tokens.
-  const payBps = pricing.payBps;
-  function amount(output: number, area: number) {
-    const input = clips.length ? Math.max(Math.round(seconds), Math.ceil(2 * output / 3)) : 0;
-    const tokens = Math.round(((output + input) * 24 + 1) * area / 1024);
-    return tokens * rate * payBps / 10000;
-  }
+  // MoMA's pre-generation formula uses the full input and output durations.
+  // Keep fractional tokens until display. Completed tasks use provider usage.
+  const tokens = (output: number, area: number) => (seconds + output) * area * outputFps / 1024;
+  const minTokens = tokens(duration === -1 ? info.minDuration : duration, pixels[0]);
+  const maxTokens = tokens(duration === -1 ? info.maxDuration : duration, pixels[1]);
+  const ratePerMillionMicroCny = rate * 1_000_000 * pricing.payBps / 10_000;
   return {
-    minMicroCny: amount(duration === -1 ? info.minDuration : duration, pixels[0]),
-    maxMicroCny: amount(duration === -1 ? info.maxDuration : duration, pixels[1]),
+    minTokens, maxTokens, ratePerMillionMicroCny,
+    minMicroCny: minTokens * ratePerMillionMicroCny / 1_000_000,
+    maxMicroCny: maxTokens * ratePerMillionMicroCny / 1_000_000,
   };
 }
 

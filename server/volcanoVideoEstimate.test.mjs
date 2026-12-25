@@ -29,29 +29,35 @@ test("expose pricing only for a permitted MoMA account and active model resoluti
   assert.equal(caps.estimatePricing.payBps, 4000);
 });
 
-test("estimated fixed output matches post-generation pricing, with the discount applied once", () => {
-  for (const [model, resolution, duration, references, tokens] of [
-    [base, "720p", 4, [], 87300],
-    [base, "720p", 15, [{ type: "image" }], 324900],
-    [pro, "1080p", 15, [{ type: "image" }, { type: "image" }], 731025],
-    [pro, "1080p", 15, [video], 1217025],
-    [pro, "720p", 7, [], 152100],
+test("quotes use 24 frames per second, image-only pricing and a single discount", () => {
+  for (const [model, resolution, duration, references, tokens, microCny] of [
+    [base, "720p", 4, [], 86400, 3179520],
+    [base, "720p", 15, [{ type: "image" }], 324000, 11923200],
+    [pro, "1080p", 15, [{ type: "image" }, { type: "image" }], 729000, 44906400],
+    [pro, "1080p", 15, [video], 1218888, 44855078.4],
+    [pro, "720p", 7, [], 151200, 8467200],
   ]) {
-    const input = { model, modelId: model, resolution, duration, references };
-    const amount = videoCostForOwner({ input, accountId: user.accountId, status: "done", volcanoCredential: { provider: "cme" },
-      providerUsage: { completion_tokens: tokens, total_tokens: tokens } }, user, 4000, "");
-    assert.ok(amount > 0);
-    const result = estimate(input);
-    assert.equal(result.minMicroCny, amount);
-    assert.equal(result.maxMicroCny, amount);
+    const result = estimate({ model, resolution, duration, references });
+    assert.equal(result.minMicroCny, microCny);
+    assert.equal(result.maxMicroCny, microCny);
+    assert.equal(result.minTokens, tokens);
+    assert.equal(result.maxTokens, tokens);
   }
 });
 
-test("reference video duration accounts for multiple clips, the short clip minimum and unknown lengths", () => {
+test("a successful task uses the provider's completion count even when it exceeds the quote", () => {
+  const task = { input: { ...draft, modelId: pro }, accountId: user.accountId, status: "done",
+    volcanoCredential: { provider: "cme" }, providerUsage: { completion_tokens: 731025, total_tokens: 800000 } };
+  assert.equal(estimate().minMicroCny, 44906400);
+  assert.equal(videoCostForOwner(task, user, 4000, ""), 45031140);
+});
+
+test("video inputs add their exact combined length without a floor, rounding or extra frames", () => {
   const refs = { references: [video] };
-  assert.equal(estimate(refs, [{ ...asset, durationSeconds: 2 }]).minMicroCny, 1217025 * 92 * 0.4);
+  assert.equal(estimate(refs, [{ ...asset, durationSeconds: 2 }]).minMicroCny, 30404160);
   const both = estimate({ references: [video, { ...video, assetId: "second" }] }, [asset, { ...asset, id: "second", durationSeconds: 4 }]);
-  assert.equal(both.minMicroCny, (29 * 24 + 1) * 2025 * 92 * 0.4);
+  assert.equal(both.minMicroCny, 52008998.4);
+  assert.equal(both.minTokens, 1413288);
   assert.equal(estimate(refs, []), null);
   assert.equal(estimate({ references: [{ type: "video", url: "https://example.org/video" }] }), null);
   assert.equal(estimate(refs, [{ ...asset, durationSeconds: 31 }]), null);
@@ -59,15 +65,15 @@ test("reference video duration accounts for multiple clips, the short clip minim
 
 test("smart duration and adaptive ratio use ranges, incomplete batches never show a partial total", () => {
   const range = estimate({ model: base, duration: -1, resolution: "720p" });
-  assert.equal(range.minMicroCny, 87300 * 92 * 0.4);
-  assert.equal(range.maxMicroCny, 324900 * 92 * 0.4);
+  assert.equal(range.minMicroCny, 3179520);
+  assert.equal(range.maxMicroCny, 11923200);
   const adaptive = estimate({ ratio: "adaptive" });
   assert.ok(adaptive.minMicroCny <= estimate().minMicroCny && adaptive.maxMicroCny > estimate().maxMicroCny);
   assert.equal(estimate({ ratio: "3:4" }).minMicroCny, estimate({ ratio: "4:3" }).minMicroCny);
-  assert.equal(estimate({ resolution: "480p" }).minMicroCny, Math.round(361 * 854 * 480 / 1024) * 140 * 4000 / 10000);
+  assert.equal(estimate({ resolution: "480p" }).minMicroCny, 8070300);
   const fixed = estimate();
   assert.deepEqual(sumEstimates([range, fixed]), {
-    minMicroCny: range.minMicroCny + fixed.minMicroCny, maxMicroCny: range.maxMicroCny + fixed.maxMicroCny,
+    minMicroCny: 48085920, maxMicroCny: 56829600,
   });
   assert.equal(sumEstimates([fixed, null]), null);
   assert.equal(estimate({ model: base, duration: 30 }), null);

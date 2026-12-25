@@ -34,6 +34,27 @@ function formatEstimate(estimate: VideoEstimate | null) {
   return min === max ? min : `${min}–${max}`;
 }
 
+function quoteBreakdown(quote: NonNullable<ReturnType<typeof estimateVideo>>) {
+  const min = Math.round(quote.minTokens).toLocaleString("zh-CN");
+  const max = Math.round(quote.maxTokens).toLocaleString("zh-CN");
+  const quantity = min === max ? min : `${min}–${max}`;
+  return `约 ${quantity} tokens × ${formatVideoCost(quote.ratePerMillionMicroCny)}/百万 tokens`;
+}
+
+function TaskUsage({ task, canSeeCosts }: { task: VolcanoVideoTask; canSeeCosts: boolean }) {
+  if (task.excludedFromBilling) return <small className="volcano-video-usage">测试期任务 · 不计入用量和费用</small>;
+  const completion = task.providerUsage?.completion_tokens;
+  const total = task.providerUsage?.total_tokens || completion;
+  if (!total) return null;
+  return <small className="volcano-video-usage">
+    本次用量 {total.toLocaleString("zh-CN")} tokens
+    {canSeeCosts && task.estimatedMicroCny != null && <>
+      {!!completion && completion !== total && <> · 计费用量 {completion.toLocaleString("zh-CN")} tokens</>}
+      {" · "}按返回用量估算 {formatVideoCost(task.estimatedMicroCny)}
+    </>}
+  </small>;
+}
+
 function LocalImage({ file, number }: { file: File; number: number }) {
   const [url, setUrl] = useState("");
   useEffect(() => {
@@ -153,10 +174,10 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const quote = quoteConfig && !needsUpload ? estimateVideo(editor, quoteConfig, assetChoices) : null;
   const payBps = quoteConfig?.estimatePricing?.payBps;
   const quoteNote = [
+    videoCount ? "含视频输入" : "无视频输入",
     payBps && payBps < 10000 ? `已按 ${payBps / 1000} 折计算` : "",
     duration === -1 ? `智能时长 ${minDuration}–${maxDuration} 秒` : "",
     ratio === "adaptive" ? "自适应比例" : "",
-    videoCount ? "含参考视频" : "",
     "以生成后用量为准",
   ].filter(Boolean).join(" · ");
   const draftQuotes = new Map(readyDrafts.map(draft => [draft.id, quoteConfig && estimateVideo(draft, quoteConfig, assetChoices)]));
@@ -627,6 +648,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
         <span>{drafts.length ? `${drafts.length} 个批量草稿 · ` : ""}{capabilities?.teamGallery && "成片和账号名将对所有已开通火山视频的同事可见。"}</span>
         {quoteConfig && !editor.pending && <output className="volcano-estimate" aria-label="本次预估费用" aria-live="polite" aria-atomic="true">
           <span>本次预估 <strong>{formatEstimate(quote)}</strong></span>
+          {quote && <small>{quoteBreakdown(quote)}</small>}
           <small>{quote ? quoteNote : needsUpload ? "请先补充参考素材" : "请检查生成参数、单价和参考视频时长"}</small>
         </output>}
         <div>
@@ -690,10 +712,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
             {task.missingReferences && !task.submissionUncertain && <p className="volcano-video-task-warning">原参考素材已过期或不可访问。{task.resumeAvailable ? "恢复已有结果无需重新上传。" : "请复用提示词和参数并重新上传素材。"}</p>}
             {checkResult?.id === task.id && <p role={checkResult.failed ? "alert" : "status"}>{checkResult.message}</p>}
             {task.warning && <p className="volcano-video-task-warning">{task.warning}</p>}
-            {task.excludedFromBilling ? <small className="volcano-video-usage">测试期任务 · 不计入用量和费用</small>
-              : !!task.providerUsage?.total_tokens && <small className="volcano-video-usage">本次用量 {task.providerUsage.total_tokens.toLocaleString()} tokens
-              {onShowCosts && task.estimatedMicroCny != null && <> · 预估 {formatVideoCost(task.estimatedMicroCny)}</>}
-            </small>}
+            <TaskUsage task={task} canSeeCosts={canSeeCosts} />
             <div className="volcano-video-task-actions">
               {task.status === "done" && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void saveTemplate(task)}>保存为样片</button>}
               {(task.status === "queued" || task.status === "running") && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void cancel(task)}><X size={15} />取消</button>}

@@ -113,27 +113,48 @@ browserTest("quotes update before submission and include only the queued drafts 
     } },
   } });
   const quote = page.getByLabel("本次预估费用");
-  await quote.getByText("¥4.01").waitFor();
+  await quote.getByText("¥3.97").waitFor();
+  assert.match(await quote.innerText(), /108,000 tokens/);
+  assert.match(await quote.innerText(), /¥36\.80\/百万 tokens/);
   await prompt.fill("@");
   await page.getByRole("option", { name: /镜头/ }).click();
-  await quote.getByText("¥4.37").waitFor();
+  await quote.getByText("¥4.35").waitFor();
+  assert.match(await quote.innerText(), /194,400 tokens/);
+  assert.match(await quote.innerText(), /¥22\.40\/百万 tokens/);
   await button("加入批量任务").click();
-  await quote.getByText("¥4.01").waitFor();
+  await quote.getByText("¥3.97").waitFor();
   for (const [label, value] of [["模型", pro.id], ["时长", "15"], ["分辨率", "1080p"]]) {
     await page.locator(".volcano-video-settings").getByLabel(label).selectOption(value);
   }
-  await quote.getByText("¥45.03").waitFor();
+  await quote.getByText("¥44.91").waitFor();
+  assert.match(await quote.innerText(), /729,000 tokens/);
+  assert.match(await quote.innerText(), /¥61\.60\/百万 tokens/);
   await prompt.fill("第二条");
   await button("加入批量任务").click();
   const batch = page.getByRole("region", { name: "批量视频任务" });
-  await batch.getByText(/预估合计.*¥49\.41/).waitFor();
+  await batch.getByText(/预估合计.*¥49\.26/).waitFor();
   await page.locator(".volcano-video-settings").getByLabel("时长").selectOption("-1");
-  await quote.getByText("¥12.10–¥89.94").waitFor();
+  await quote.getByText("¥11.98–¥89.81").waitFor();
   await button("批量提交").click();
-  assert.match(confirmations[0], /预估合计.*¥49\.41/);
+  assert.match(confirmations[0], /预估合计.*¥49\.26/);
   await batch.getByRole("button", { name: "移除" }).first().click();
-  await batch.getByText(/预估合计.*¥45\.03/).waitFor();
+  await batch.getByText(/预估合计.*¥44\.91/).waitFor();
   assert.equal(posts.length, 0);
+});
+
+browserTest("history shows the completion count used for pricing, even when the total is missing or differs", async t => {
+  const completed = { ...task, status: "done", estimatedMicroCny: 45031140, input: {
+    ...settings, model: "doubao-seedance-2.5", duration: 15, resolution: "1080p",
+  } };
+  const { page } = await setup(t, { costs: true, tasks: [
+    { ...completed, providerUsage: { completion_tokens: 731025 } },
+    { ...completed, id: "task-2", providerUsage: { completion_tokens: 731025, total_tokens: 800000 } },
+  ] });
+  const usage = page.locator(".volcano-video-usage");
+  await usage.first().waitFor();
+  assert.equal(await usage.count(), 2);
+  for (const text of await usage.allInnerTexts()) assert.match(text, /731,025 tokens.*¥45\.03/);
+  assert.match(await usage.nth(1).innerText(), /800,000 tokens/);
 });
 
 browserTest("the separate team gallery labels and filters videos without adding them to personal tasks", async t => {
