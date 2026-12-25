@@ -1,7 +1,8 @@
 import { FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
 import { useVideoDownloads } from "./VolcanoVideoDownload";
-import { listVideoReferences, uploadVideoReference as uploadVideoReferenceAsset, type LibraryAsset } from "./lib/assetApi";
+import { listVideoReferences, type LibraryAsset } from "./lib/assetApi";
+import { InterruptedUpload, uploadVideoFile, type UploadProgress } from "./lib/videoUploads";
 import { formatVideoCost, PersonalCosts } from "./VolcanoCosts";
 import { jumpToVideos, VolcanoTeamGallery } from "./VolcanoTeamGallery";
 import { VideoCanvasWorkspace } from "./VideoCanvasWorkspace";
@@ -153,6 +154,11 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   }, [view]);
   const [canvasOpened, setCanvasOpened] = useState(false);
   const [readingImage, setReadingImage] = useState(false);
+  const [upload, setUpload] = useState<(UploadProgress & { name: string }) | null>(null);
+  const [interruptedVideo, setInterruptedVideo] = useState<File | null>(null);
+  function showUpload(progress: UploadProgress, name: string) {
+    if (active()) setUpload(progress.percent === 100 ? null : { ...progress, name });
+  }
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState("");
@@ -193,7 +199,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const canSeeCosts = Boolean(onShowCosts);
   const quoteConfig = canSeeCosts && capabilities?.configured && capabilities.provider === "cme" ? capabilities : null;
   const overLimit = referenceCountError(editor, modelInfo);
-  const quote = quoteConfig && !needsUpload && !overLimit ? estimateVideo(editor, quoteConfig, assetChoices) : null;
+  const incomplete = needsUpload || !!overLimit || !!interruptedVideo;
+  const quote = quoteConfig && !incomplete ? estimateVideo(editor, quoteConfig, assetChoices) : null;
   const payBps = quoteConfig?.estimatePricing?.payBps;
   const quoteNote = [
     videoCount ? "含视频输入" : "无视频输入",
@@ -278,12 +285,17 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     if (!["video/mp4", "video/quicktime"].includes(file.type)) { setError("参考视频仅支持 MP4 或 MOV。"); return; }
     if (references.filter(item => item.type === "video").length >= maxVideos) { setError(`${modelInfo?.label || "当前模型"}最多支持 ${maxVideos} 个参考视频。`); return; }
     setReadingImage(true); setError("");
+    setInterruptedVideo(null);
     try {
-      const asset = await uploadVideoReferenceAsset(file);
+      const { asset } = await uploadVideoFile(file, draftScope, p => showUpload(p, file.name), active);
+      if (!active()) return;
+      if (!asset) throw new Error("未收到视频素材信息，请重新上传。");
       includeAssets([asset]);
       addAssetReference(asset, null, [asset, ...assetChoices.filter(item => item.id !== asset.id)]);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "参考视频上传失败。"); }
-    finally { setReadingImage(false); }
+    } catch (cause) {
+      if (cause instanceof InterruptedUpload) setInterruptedVideo(file);
+      setError(cause instanceof Error ? cause.message : "参考视频上传失败。");
+    } finally { setReadingImage(false); setUpload(null); }
   }
 
   async function useCanvasAssets(assets: LibraryAsset[], task: VolcanoVideoTask) {
@@ -439,7 +451,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
           if (!await checkpoint({ ...draft, error: problem })) break;
           continue;
         }
-        const task = await runVideoSubmission(draft, action, checkpoint, active, draftScope);
+        const task = await runVideoSubmission(draft, action, checkpoint, active, draftScope, showUpload);
+        setUpload(null);
         if (storageFailed || !active()) break;
         if (!task) continue;
         setTasks(current => [task, ...current.filter(item => item.id !== task.id)]);
@@ -449,13 +462,14 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
         if (!saved) break;
       }
     } finally {
+      setUpload(null);
       setSubmitting(false);
     }
   }
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!locked && hasContent && !needsUpload) void submitItems([editor], "submit");
+    if (!locked && hasContent && !incomplete) void submitItems([editor], "submit");
   }
 
   function submitDrafts() {
@@ -482,7 +496,10 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   function addImages(files: File[]) {
     if (locked || !files.length) return;
     if (imageCount + files.length > maxImages) { setError(`${modelInfo?.label || "当前模型"}最多支持 ${maxImages} 张参考图片。`); return; }
-    if (files.some(file => !file.type.startsWith("image/") || file.size <= 0 || file.size >= 30 * 1024 * 1024)) {
+    if (files.some(file => !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(file.type))) {
+      setError("参考图片仅支持 JPG、PNG、WebP 和 GIF。"); return;
+    }
+    if (files.some(file => file.size <= 0 || file.size >= 30 * 1024 * 1024)) {
       setError("请选择大于 0 且小于 30 MB 的图片。"); return;
     }
     const next = [...referenceImages, ...files];
@@ -660,12 +677,21 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
           <input ref={videoReferenceInputRef} type="file" accept="video/mp4,video/quicktime,.mp4,.mov" hidden disabled={locked} onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; void uploadVideoReference(file); }} />
           <button className="secondary" type="button" disabled={locked || videoCount >= maxVideos} onClick={() => videoReferenceInputRef.current?.click()}><Video size={16} />上传视频</button>
         </div>
+        {interruptedVideo && <div className="video-download">
+          <span>{interruptedVideo.name}</span>
+          <button className="secondary" type="button" disabled={locked} onClick={() => void uploadVideoReference(interruptedVideo)}>继续上传</button>
+          <button className="secondary" type="button" disabled={locked} onClick={() => { setInterruptedVideo(null); setError(""); }}>放弃上传</button>
+        </div>}
         {previews("video")}
       </section>
       {references.some(ref => ref.type === "audio") && <section className="volcano-video-image-field" aria-label="参考音频">
         <strong>参考音频</strong>{previews("audio")}
       </section>}
       </div>
+      {upload && <div className="video-download" role="status">
+        <progress aria-label="素材上传进度" value={upload.percent} max={100} />
+        <span>{upload.retrying ? "连接中断，正在续传" : "正在上传"} {upload.name} · {upload.percent}%</span>
+      </div>}
       {submissionNotice(editor)}
       {overLimit && <p role="alert" className="volcano-video-task-error">{overLimit}</p>}
       <footer className="volcano-video-form-footer">
@@ -676,8 +702,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
           <small>{quote ? quoteNote : needsUpload ? "请先补充参考素材" : "请检查生成参数、单价和参考视频时长"}</small>
         </output>}
         <div>
-          <button className="secondary" type="button" disabled={locked || needsUpload || !!overLimit || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
-          <button className="primary" type="submit" disabled={locked || !!storageError || !capabilities?.configured || !modelInfo || !hasContent || needsUpload || !!overLimit}>
+          <button className="secondary" type="button" disabled={locked || incomplete || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
+          <button className="primary" type="submit" disabled={locked || !!storageError || !capabilities?.configured || !modelInfo || !hasContent || incomplete}>
             {submitting ? <Loader2 className="spin" size={17} /> : <Play size={16} fill="currentColor" />}{submitting ? "提交中" : "开始生成"}
           </button>
         </div>
@@ -748,18 +774,19 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
               {task.missingReferences && !task.submissionUncertain && <button className="secondary" type="button" disabled={locked} onClick={() => reuseSettings(task)}>复用提示词和参数</button>}
               {task.submissionUncertain && !task.reviewClosedAt && <button className="secondary" type="button" disabled={!!busyTaskId} onClick={() => void reconcile(task.id)}><RefreshCw size={15} />核对上游状态</button>}
               {canRetryOrResume(task) && <button className="secondary" type="button" disabled={busyTaskId === task.id || (!task.resumeAvailable && activeTasks)} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
-              {task.results[0]?.url && downloadButton(task.id, task.results[0].url)}
             </div>
           </div>
           {task.results[0]?.url ? <figure className="my-video-preview">
             {playingTask === task.id
-              ? <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls autoPlay playsInline />
+              ? <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls controlsList="nodownload" autoPlay playsInline />
               : <button type="button" className="volcano-video-player" aria-label="播放我的成片" onClick={() => setPlayingTask(task.id)}>
                   <img loading="lazy" alt="" src={`/workbench/volcano-video/tasks/${encodeURIComponent(task.id)}/poster?v=${encodeURIComponent(task.updatedAt || task.createdAt)}`}
                     onError={event => { event.currentTarget.hidden = true; }}/>
                   <span><Play size={17} fill="currentColor"/></span>
                 </button>}
-            <figcaption>我的成片 · <strong>{username}</strong></figcaption>
+            <figcaption>我的成片 · <strong>{username}</strong>
+              {downloadButton(task.id, task.results[0].url)}
+            </figcaption>
           </figure> : <div className="volcano-video-output"><Video size={25} /><span>{task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
         </article>)}
       </div>}

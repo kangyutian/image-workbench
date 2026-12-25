@@ -25,10 +25,6 @@ export async function uploadAsset(file: File): Promise<LibraryAsset> {
   return (await request(`/workbench/assets?name=${encodeURIComponent(file.name)}`, { method: "POST", headers: { "Content-Type": file.type }, body: file })).asset;
 }
 
-export async function uploadVideoReference(file: File): Promise<LibraryAsset> {
-  return (await request(`/workbench/volcano-video/references?name=${encodeURIComponent(file.name)}`, { method: "POST", headers: { "Content-Type": file.type }, body: file })).asset;
-}
-
 export async function updateAsset(id: string, changes: { name?: string; shared?: boolean }): Promise<LibraryAsset> {
   return (await request(`/workbench/assets/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) })).asset;
 }

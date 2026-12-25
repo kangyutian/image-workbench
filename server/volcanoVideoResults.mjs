@@ -93,6 +93,7 @@ async function downloadVideo(source, path, { fetchImpl, lookupImpl, maxBytes, ti
       failures++;
       // Append only when the server can verify that the object has not changed.
       const resume = offset > 0 && validator && (total === null || offset < total);
+      const previousOffset = offset;
       const headers = { "Accept-Encoding":"identity" };
       if (resume) {
         headers.Range = "bytes=" + offset + "-";
@@ -159,6 +160,8 @@ async function downloadVideo(source, path, { fetchImpl, lookupImpl, maxBytes, ti
         if (!signal.aborted && !/^(terminated|fetch failed|socket hang up)$/i.test(err.message) &&
             !/^(UND_ERR_|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|EPIPE|ERR_STREAM_PREMATURE_CLOSE)/.test(code)) throw err;
       } finally {
+        // Count stalled attempts only. A validated range can advance even if its stream breaks.
+        if (response?.status === 206 && offset > previousOffset) failures = 0;
         clearTimeout(timer);
         if (response?.body && !response.body.locked) await response.body.cancel().catch(()=>{});
       }

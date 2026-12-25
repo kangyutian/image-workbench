@@ -1,7 +1,8 @@
 import {
-  createVolcanoVideoTask, lookupVolcanoVideoSubmission, stageVolcanoVideoImage, VolcanoVideoRequestError,
+  createVolcanoVideoTask, lookupVolcanoVideoSubmission, VolcanoVideoRequestError,
   type VideoTemplate, type VolcanoVideoInput, type VolcanoVideoStagedImage, type VolcanoVideoTask,
 } from "./volcanoVideoApi";
+import { uploadVideoFile, type UploadProgress } from "./videoUploads";
 
 export type VideoReference = NonNullable<VolcanoVideoInput["references"]>[number];
 export type VideoDraft = VideoTemplate["settings"] & {
@@ -58,19 +59,6 @@ export function referenceError(draft: VideoDraft) {
   return "";
 }
 
-function readImage(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("参考图片读取失败，请重新选择。"));
-    reader.onload = () => {
-      if (typeof reader.result !== "string" || !reader.result.startsWith("data:image/")) {
-        reject(new Error("无法识别这张参考图片，请换一张图片后重试。"));
-      } else resolve(reader.result);
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
 function diagnostic(cause: unknown) {
   if (cause instanceof TypeError) return "网络连接中断。";
   if (cause instanceof Error && ["AbortError", "TimeoutError"].includes(cause.name)) return "请求超时或被中断。";
@@ -83,6 +71,7 @@ export async function runVideoSubmission(
   checkpoint: (next: VideoDraft) => Promise<boolean>,
   active: () => boolean = () => true,
   account?: string,
+  report?: (progress: UploadProgress, name: string) => void,
 ): Promise<VolcanoVideoTask | null> {
   if (!active()) return null;
   const conflict = async () => {
@@ -98,9 +87,9 @@ export async function runVideoSubmission(
     while (draft.staged.length < draft.referenceImages.length) {
       const file = draft.referenceImages[draft.staged.length];
       try {
-        const dataUrl = await readImage(file);
+        const { media } = await uploadVideoFile(file, account || "", p => report?.(p, file.name), active);
         if (!active()) return null;
-        const media = await stageVolcanoVideoImage({ dataUrl, fileName: file.name, mimeType: file.type, size: file.size }, account);
+        if (!media) throw new Error("图片暂存未返回上传凭证，请重新上传。");
         draft = { ...draft, staged: [...draft.staged, media], error: undefined };
       } catch (cause) {
         await checkpoint({ ...draft, error: `图片暂存失败，尚未提交任务。${diagnostic(cause)}` });

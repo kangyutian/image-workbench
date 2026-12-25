@@ -54,6 +54,18 @@ test("a real HTTP disconnect during an 11 MB transfer resumes in order and does 
   assert.ok(Buffer.from(await blob.arrayBuffer()).equals(bytes));
 });
 
+test("an initial network failure before the first byte also reduces range size", async t => {
+  const ranges=[];
+  t.mock.method(globalThis,"fetch",async (_,init)=>{
+    ranges.push(init.headers.range);
+    if(ranges.length===1) throw new TypeError("Failed to fetch");
+    return partial("abc","0-2/3");
+  });
+  const data=await new VideoDownload("item","Alice").run(new AbortController().signal,()=>{});
+  assert.equal(await data.text(),"abc");
+  assert.deepEqual(ranges,["bytes=0-131071","bytes=0-65535"]);
+});
+
 test("a truncated body resumes at the first missing byte, including inside the initial range", async t => {
   const requests=[];
   t.mock.method(globalThis,"fetch",async (url,init)=>{

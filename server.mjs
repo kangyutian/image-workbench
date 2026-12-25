@@ -67,6 +67,7 @@ import { createVolcanoAccountKeyStore } from "./server/volcanoVideoAccountKeys.m
 import { createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
 import { createVideoGallery, galleryPoster } from "./server/volcanoVideoGallery.mjs";
 import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } from "./server/assetLibrary.mjs";
+import { createVideoUploads } from "./server/videoUploads.mjs";
 import { createSignedAssetUrl, createSignedVideoImageUrl, verifySignedAssetToken, verifySignedVideoImage } from "./server/assetAccess.mjs";
 import { VideoTemplateStore } from "./server/videoTemplates.mjs";
 import { VideoCanvasStore, validateCanvasClips, validateCanvasGraph } from "./server/videoCanvas.mjs";
@@ -120,6 +121,7 @@ const productSuiteStore = new ProductSuiteStore({ file: productSuitesFile });
 const productSuitePromptSetStore = new ProductSuitePromptSetStore({ file: productSuitePromptSetsFile });
 const videoRemixStore = new VideoRemixStore({ file: videoRemixesFile });
 const stagedUploadStore = new TaskStore({ file: stagedUploadsFile });
+const videoUploads = createVideoUploads({ root: resolve("data", "video-upload-parts"), publish: publishVideoUpload });
 const mcpUploadStore = new McpUploadStore({ file: mcpUploadsFile });
 const mcpIdempotencyStore = new McpIdempotencyStore({ file: mcpIdempotencyFile });
 const usageLedger = new UsageLedger({ file: usageLedgerFile, database });
@@ -135,6 +137,8 @@ const usageSynchronizer = new UsageSynchronizer({
 });
 
 function cleanupExpiredStagedUploads() {
+  try { videoUploads.cleanup(); }
+  catch { console.warn("[video] incomplete upload cleanup failed"); }
   try {
     const retained = new Set();
     for (const task of taskStore.list()) {
@@ -1706,21 +1710,18 @@ async function handleStageImage(req, res, owner) {
       root: stagedImagesRoot,
       maxBytes: maxImportedImageBytes,
     })[0];
-    const image = { ...staged, stagedUploadId: uploadId };
-    stagedUploadStore.create({ id: uploadId, owner: owner.username, accountId: owner.accountId, image, claimedBy: null, consumedAt: null });
-    sendJson(res, 201, {
-      media: {
-        id: image.id,
-        fileName: image.fileName,
-        mimeType: image.mimeType,
-        size: image.size,
-        stagedUploadId: uploadId,
-      },
-    });
+    sendJson(res, 201, registerStagedImage(owner, uploadId, staged));
   } catch (error) {
     cleanupStagedImages(uploadId, { root: stagedImagesRoot });
     sendJson(res, Number(error?.statusCode || 400), { message: error instanceof Error ? error.message : "图片暂存失败。" });
   }
+}
+
+function registerStagedImage(owner, uploadId, staged) {
+  const image = { ...staged, stagedUploadId: uploadId };
+  stagedUploadStore.create({ id: uploadId, owner: owner.username, accountId: owner.accountId, image, claimedBy: null, consumedAt: null });
+  const { id, fileName, mimeType, size, stagedUploadId } = image;
+  return { media: { id, fileName, mimeType, size, stagedUploadId } };
 }
 
 function videoRemixProjectOrNotFound(id, owner) {
@@ -2664,10 +2665,39 @@ async function handleVideoTemplateUpdate(req, res, id, actor) {
   }
 }
 
+async function publishVideoUpload(path, metadata, actor) {
+  if (metadata.kind === "video") return publishAsset(path, metadata, actor, true);
+  const uploadId = taskId();
+  const { mimeType, size, name:fileName } = metadata;
+  const extension = { "image/png":"png", "image/jpeg":"jpg", "image/webp":"webp", "image/gif":"gif" }[mimeType];
+  if (!extension) throw new Error("参考图片仅支持 JPG、PNG、WebP 和 GIF。");
+  const stagedPath = join(uploadId, "0." + extension);
+  try {
+    mkdirSync(join(stagedImagesRoot,uploadId), { recursive:true, mode:0o700 });
+    renameSync(path, safeStagedPath(stagedPath, stagedImagesRoot));
+    return registerStagedImage(actor, uploadId, { fileName, mimeType, size, stagedPath });
+  } catch (error) {
+    cleanupStagedImages(uploadId, {root:stagedImagesRoot});
+    throw error;
+  }
+}
+
+async function publishAsset(tempPath, metadata, actor, videoReference) {
+  const mediaMetadata = await inspectAssetFile(tempPath, metadata.mimeType, { ffprobePath: ffprobePackage.path });
+  mkdirSync(assetFilesRoot, { recursive:true, mode:0o700 });
+  const created = assetLibrary.create({ ...metadata, ...mediaMetadata, ...(videoReference ? { videoReference: true } : {}) }, actor);
+  try {
+    renameSync(tempPath, join(assetFilesRoot, created.id));
+    return { asset: publicAsset(created, actor) };
+  } catch (error) {
+    try { assetLibrary.remove(created.id, actor); } catch { /* Preserve the original error. */ }
+    throw error;
+  }
+}
+
 async function handleAssetUpload(req, res, actor, { videoReference = false } = {}) {
   let file;
   let tempPath;
-  let created;
   try {
     const url = new URL(req.url, "http://localhost");
     const metadata = validateAssetMetadata({ name: url.searchParams.get("name"), mimeType: req.headers["content-type"], size: req.headers["content-length"] });
@@ -2683,14 +2713,12 @@ async function handleAssetUpload(req, res, actor, { videoReference = false } = {
     }
     if (received !== metadata.size) throw new Error("素材上传不完整，请重试。");
     await file.close(); file = null;
-    const mediaMetadata = await inspectAssetFile(tempPath, metadata.mimeType, { ffprobePath: ffprobePackage.path });
-    created = assetLibrary.create({ ...metadata, ...mediaMetadata, ...(videoReference ? { videoReference: true } : {}) }, actor);
-    renameSync(tempPath, join(assetFilesRoot, created.id)); tempPath = null;
-    sendJson(res, 201, { asset: publicAsset(created, actor) });
+    const result = await publishAsset(tempPath, metadata, actor, videoReference);
+    tempPath = null;
+    sendJson(res, 201, result);
   } catch (error) {
     if (file) await file.close().catch(() => undefined);
     if (tempPath) await unlinkFile(tempPath).catch(() => undefined);
-    if (created) { try { assetLibrary.remove(created.id, actor); } catch { /* Preserve the original error. */ } }
     sendJson(res, Number(error?.statusCode || 400), { message: error instanceof Error ? error.message : "素材上传失败。" });
   }
 }
@@ -3451,6 +3479,21 @@ const httpServer = createServer((req, res) => {
       return;
     }
     sendJson(res, 405, { message: "不支持的操作。" }); return;
+  }
+
+  const upload = req.url?.match(/^\/workbench\/volcano-video\/uploads\/([a-f0-9-]{36})(?:\?[^#]*)?$/);
+  if (upload && req.method === "PUT") {
+    const user = requireVolcanoVideoUser(req, res);
+    if (!user) return;
+    if (!req.headers["x-workbench-account"]) return sendJson(res, 412, {message:"请刷新页面后重新上传。"});
+    void videoUploads.receive(req, user, upload[1]).then(result => {
+      if (!res.destroyed) sendJson(res, result.asset || result.media ? 201 : 200, result);
+    }).catch(error => {
+      if (res.destroyed) return;
+      if (error.code) return sendJson(res, 503, {message:"服务器暂时无法保存上传分段。"});
+      sendJson(res, error.statusCode || 400, {message:error.message || "上传失败，请重试。"});
+    });
+    return;
   }
 
   if (req.url?.match(/^\/workbench\/volcano-video\/references(?:\?[^#]*)?$/)) {

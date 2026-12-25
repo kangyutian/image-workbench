@@ -128,7 +128,7 @@ function CanvasExports({ canvasId, disabled, summary, downloadButton, visible }:
     </div>}
     {!error && history[0]?.status === "error" && <p className="inline-error" role="alert">{history[0].error || "最近一次视频合成失败。"}</p>}
     {completed.length > 0 && <section className="video-canvas-export-result" aria-label="最近导出">
-      {visible && <video src={completed[0].url} controls playsInline preload="none" />}
+      {visible && <video src={completed[0].url} controls controlsList="nodownload" playsInline preload="none" />}
       <div className="video-canvas-downloads">
         <strong>最近导出</strong>
         {completed.map(job => job.url && downloadButton(job.id, job.url,

@@ -1040,7 +1040,11 @@ button:disabled { cursor: not-allowed; opacity: 0.62; }
 .volcano-video-task-actions .secondary { align-items: center; display: inline-flex; gap: 6px; }
 .volcano-video-output { align-items: center; aspect-ratio: 16 / 9; background: #f3f6f7; border: 1px dashed #cbd5dd; border-radius: 5px; color: #7b8994; display: flex; flex-direction: column; font-size: 12px; gap: 8px; justify-content: center; min-width: 0; }
 .volcano-video-player { aspect-ratio: 16 / 9; background: #101820; border-radius: 5px; display: block; max-height: 440px; object-fit: contain; width: 100%; }
-.my-video-preview button { display: grid; place-items: center; position: relative; overflow: hidden; padding: 0; border: 0; cursor: pointer; color: white; }
+.my-video-preview > button { display: grid; place-items: center; position: relative; overflow: hidden; padding: 0; border: 0; cursor: pointer; color: white; }
+.my-video-preview figcaption { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.my-video-preview figcaption > :last-child { margin-left: auto; }
+.my-video-preview figcaption .secondary { display: inline-flex; align-items: center; gap: 5px; color: #006b66; }
+.video-download span { min-width: 0; overflow-wrap: anywhere; }
 .video-download { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: #50687c; font-variant-numeric: tabular-nums; }
 .video-download progress { accent-color: #008478; width: 94px; height: 9px; }
 .video-download .icon-button { width: 28px; height: 28px; }

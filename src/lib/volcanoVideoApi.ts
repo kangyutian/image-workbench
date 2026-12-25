@@ -1,13 +1,6 @@
 export type VolcanoVideoModelId = "doubao-seedance-2.0" | "doubao-seedance-2.0-fast" | "doubao-seedance-2.0-mini" | "doubao-seedance-2.5" | "doubao-seedance-2.5-flash";
 export type VolcanoVideoStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
-export interface VolcanoVideoImageUpload {
-  fileName: string;
-  mimeType: string;
-  size: number;
-  dataUrl: string;
-}
-
 export interface VolcanoVideoStagedImage {
   id?: string;
   fileName: string;
@@ -128,16 +121,6 @@ export async function updateVideoTemplate(id: string, changes: { shared: boolean
 
 export async function deleteVideoTemplate(id: string): Promise<void> {
   await request(`/workbench/volcano-video/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
-}
-
-export async function stageVolcanoVideoImage(media: VolcanoVideoImageUpload, account?: string): Promise<VolcanoVideoStagedImage> {
-  const body = await request("/workbench/stage-image", {
-    method: "POST",
-    headers: scopeHeaders(account), signal: AbortSignal.timeout(120_000),
-    body: JSON.stringify({ media, module: "official-video" }),
-  });
-  if (!body?.media?.stagedUploadId) throw new Error("图片暂存未返回上传凭证，请重新上传。");
-  return body.media as VolcanoVideoStagedImage;
 }
 
 function submittedTask(body: { task?: VolcanoVideoTask }): VolcanoVideoTask {

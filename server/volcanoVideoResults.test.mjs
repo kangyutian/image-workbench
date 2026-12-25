@@ -37,6 +37,17 @@ function fixture(t, replies, overrides={}) {
   });
   return { calls, root, save:()=>store("task",source) };
 }
+test("repeated short reads with verified progress do not exhaust the upstream no-progress budget", async t=>{
+  const replies=Array.from("abcdef",(letter,i)=>()=>video(letter, {
+    "content-length":String(6-i), ...(i?{"content-range":"bytes "+i+"-5/6"}:{})
+  },i?206:200));
+  const {calls,root,save}=fixture(t,replies);
+  await save();
+  assert.equal(readFileSync(join(root,"task.mp4"),"utf8"),"abcdef");
+  assert.equal(calls.length,6);
+  assert.equal(calls[5].get("range"),"bytes=5-");
+});
+
 test("a terminated download resumes from persisted bytes, without publishing a partial video", async t=>{
   const {calls, root, save}=fixture(t,[interrupted,()=>video("def",{"content-range":"bytes 3-5/6","content-length":"3"},206)]);
   assert.equal(await save(),"/workbench/volcano-video/tasks/task/media");

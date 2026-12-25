@@ -44,10 +44,12 @@ export class VideoDownload {
           retries = 0;
         } catch (error) {
           signal.throwIfAborted();
-          if (error instanceof InvalidVideoDownload || retries >= 3) throw error;
+          if (error instanceof InvalidVideoDownload) throw error;
+          if (part.next > start) retries = 0;
+          if (retries >= 3) throw error;
           // A weak connection may consistently drop large responses after
           // the same number of bytes. Shorten subsequent requests as well.
-          if (part.next > start) this.requestBytes = RECOVERY_BYTES;
+          this.requestBytes = RECOVERY_BYTES;
           report(percent(), true);
           await new Promise(resolve => setTimeout(resolve, 400 * 2 ** retries++));
         }

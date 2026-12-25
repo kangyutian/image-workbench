@@ -80,11 +80,18 @@ async function setup(t, options = {}) {
       if (options.conflict) return reply({ message: "暂无法确认，请稍后核对" }, 409);
       return reply({ task, message: "已找到上游任务" });
     }
-    if (path.endsWith("/stage-image")) {
-      const { dataUrl, ...media } = req.postDataJSON().media;
-      stages.push(dataUrl);
-      if (options.failStage === stages.length) return reply({ message: "暂存失败" }, 500);
-      return reply({ media: { ...media, stagedUploadId: "upload-" + stages.length } });
+    if (path.includes("/volcano-video/uploads/")) {
+      const headers = req.headers();
+      const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(headers["content-range"]);
+      if (req.method() !== "PUT" || !range || !headers["x-workbench-account"]) return reply({}, 400);
+      const [next, size] = [Number(range[2])+1, Number(range[3])];
+      stages.push([path, headers["content-range"]]);
+      if (options.dropPart === stages.length) return route.abort();
+      if (options.failStage === stages.length) return reply({ message: "暂存失败" }, 400);
+      if (next < size) return reply({ next });
+      if (headers["content-type"] === "video/mp4") return reply({ next, asset:{...assets[1],size} });
+      const media = { fileName:new URL(req.url()).searchParams.get("name"), mimeType:headers["content-type"], size };
+      return reply({ next, media: { ...media, stagedUploadId: "upload-" + stages.length } });
     }
     if (path.endsWith("/tasks") && req.method() === "POST") {
       posts.push(req.postData());
@@ -230,6 +237,7 @@ browserTest("personal history loads covers only, retries a failed range and save
   assert.equal(covers,1);
   assert.equal(await page.locator(".my-video-preview video").count(),0);
   assert.equal(requests.length,0);
+  assert.equal(await page.locator(".my-video-preview").getByRole("button",{name:"下载视频"}).count(),1);
   const saved=page.waitForEvent("download",{timeout:8000});
   await button("下载视频").click();
   const download=await saved;
@@ -238,10 +246,14 @@ browserTest("personal history loads covers only, retries a failed range and save
   assert.ok(requests.every(headers=>headers["x-workbench-account"]==="account-A"));
   assert.ok(requests.slice(1).every(headers=>headers["if-range"]==='"v1"'));
   assert.equal(requests.filter(headers=>headers.range===requests[0].range).length,1);
-  assert.equal(requests.filter(headers=>headers.range===requests[1].range).length,2);
+  const retryStart = Number(/^bytes=(\d+)-/.exec(requests[1].range)[1]);
+  const retried = requests.slice(2).filter(headers => headers.range.startsWith("bytes="+retryStart+"-"));
+  assert.equal(retried.length,1);
+  assert.equal(retried[0].range, "bytes="+retryStart+"-"+(retryStart+65535));
   assert.equal(posts.length,0);
   await play.click();
   assert.match(await page.locator(".my-video-preview video").getAttribute("src"),/task-1\/media\?v=/);
+  assert.equal(await page.locator(".my-video-preview video").getAttribute("controlslist"),"nodownload");
   await button("视频画布").click();
   await page.locator(".my-video-preview video").waitFor({state:"detached"});
   await button("视频生成").click();
@@ -419,6 +431,15 @@ browserTest("a failed pre-POST write leaves the unsent editor editable with a vi
   assert.equal(posts.length, 0);
   assert.equal(await prompt.isEditable(), true);
   assert.equal(await button("核对提交状态").count(), 0);
+});
+
+browserTest("a reference video retry keeps the same range and does not submit a generation", async t => {
+  const { page, stages, posts } = await setup(t, {dropPart:2});
+  await page.locator('input[accept^="video/mp4"]').setInputFiles({name:"upload.mp4",mimeType:"video/mp4",buffer:Buffer.alloc(800*1024)});
+  await page.getByText(/正在续传/).waitFor();
+  await page.getByText("参考视频（1/3）").waitFor();
+  assert.deepEqual(stages[1], stages[2]);
+  assert.equal(posts.length,0);
 });
 
 browserTest("a partial upload failure keeps already staged media across reload", async t => {
