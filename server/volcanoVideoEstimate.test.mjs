@@ -7,7 +7,7 @@ import { videoCostForOwner, videoEstimatePricing } from "./volcanoCosts.mjs";
 const { outputFiles } = buildSync({ entryPoints: ["src/lib/volcanoVideoEstimate.ts"], bundle: true, write: false, format: "esm" });
 const { estimateVideo, sumEstimates } = await import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
 const user = { accountId: "one", role: "user", modules: ["official-video"] };
-const base = "doubao-seedance-2.0", pro = "doubao-seedance-2.5";
+const base = "doubao-seedance-2.0", pro = "doubao-seedance-2.5", flash = "doubao-seedance-2.5-flash";
 const caps = {
   configured: true, provider: "cme",
   models: Object.entries(CME_VIDEO_MODELS).filter(([, m]) => m.apiModelId).map(([id, model]) => ({ id, ...model })),
@@ -24,9 +24,24 @@ test("expose pricing only for a permitted MoMA account and active model resoluti
   assert.equal(price({ ...user, modules: [] }), undefined);
   assert.equal(price(user, "ark"), undefined);
   assert.equal(price(user, "cme", "bad"), undefined);
-  assert.deepEqual(Object.keys(caps.estimatePricing.rates), [base, pro]);
+  assert.deepEqual(Object.keys(caps.estimatePricing.rates), [base, pro, flash]);
+  assert.deepEqual(caps.estimatePricing.rates[flash], { "480p": [92, 56], "720p": [92, 56] });
   assert.deepEqual(Object.keys(caps.estimatePricing.rates[pro]), ["480p", "720p", "1080p"]);
   assert.equal(caps.estimatePricing.payBps, 4000);
+});
+
+test("Flash quotes use 2.5 pixel sizes and apply the MoMA discount once for each input type", () => {
+  const flashCaps = { ...caps, estimatePricing: videoEstimatePricing(user, "cme", CME_VIDEO_MODELS, "3650") };
+  const quote = (resolution, references = []) => estimateVideo(
+    { ...draft, model: flash, resolution, references }, flashCaps, [{ ...asset, durationSeconds: 5 }]);
+  assert.equal(quote("1080p"), null);
+  assert.equal(quote("480p").minTokens, 15 * 854 * 480 * 24 / 1024);
+  assert.equal(quote("720p").minMicroCny, 10879920);
+  assert.equal(quote("720p", [video]).minMicroCny, 8830080);
+  const task = { input: { ...draft, model: flash, modelId: flash, resolution: "720p" },
+    providerTaskId: "flash-task", accountId: user.accountId, status: "done",
+    volcanoCredential: { provider: "cme" }, providerUsage: { completion_tokens: 324000 } };
+  assert.equal(videoCostForOwner(task, user, 3650, ""), quote("720p").minMicroCny);
 });
 
 test("quotes use 24 frames per second, image-only pricing and a single discount", () => {

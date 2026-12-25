@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { buildSync } from "esbuild";
+import { CME_VIDEO_MODELS } from "./volcanoVideo.mjs";
+import { videoEstimatePricing } from "./volcanoCosts.mjs";
 
 // Optional offline browser suite. Set VOLCANO_TEST_BROWSER to a Chromium executable
 // with Playwright available to Node. Everything, including the document, is intercepted.
@@ -105,6 +107,50 @@ async function setup(t, options = {}) {
   const expectPrompt = value => page.waitForFunction(expected => document.querySelector("textarea")?.value === expected, value);
   return { page, posts, lookups, stages, actions, prompt, button, upload, expectPrompt };
 }
+
+const moMaCapabilities = {
+  models: Object.entries(CME_VIDEO_MODELS).filter(([, item]) => item.apiModelId).map(([id, item]) => ({ id, ...item })),
+  estimatePricing: videoEstimatePricing({ role: "admin" }, "cme", CME_VIDEO_MODELS, "3650"),
+};
+const flashId = "doubao-seedance-2.5-flash";
+
+browserTest("MoMA switches 1080p to Flash at 720p and keeps each queued model and price separate", async t => {
+  const { page, prompt, button, posts } = await setup(t, { costs: true, capabilities: moMaCapabilities });
+  const field = name => page.locator(".volcano-video-settings").getByLabel(name);
+  await field("模型").selectOption("doubao-seedance-2.5");
+  await field("时长").selectOption("15");
+  await field("分辨率").selectOption("1080p");
+  await prompt.fill("标准");
+  await button("加入批量任务").click();
+  await field("模型").selectOption({ label: "Seedance 2.5 Flash" });
+  assert.equal(await field("分辨率").inputValue(), "720p");
+  assert.deepEqual(await field("分辨率").locator("option").allTextContents(), ["480p", "720p"]);
+  await page.getByLabel("本次预估费用").getByText("¥10.88").waitFor();
+  await prompt.fill("快速");
+  await button("加入批量任务").click();
+  await button("批量提交").click();
+  await page.getByRole("region", { name: "批量视频任务" }).waitFor({ state: "detached" });
+  assert.deepEqual(posts.map(text => {
+    const { model, resolution, duration } = JSON.parse(text);
+    return [model, resolution, duration];
+  }), [["doubao-seedance-2.5", "1080p", 15], [flashId, "720p", 15]]);
+});
+
+browserTest("switching to Flash preserves over-limit images and blocks staging until corrected", async t => {
+  const { page, button, posts, stages, upload } = await setup(t, { capabilities: moMaCapabilities });
+  const select = page.locator(".volcano-video-settings").getByLabel("模型");
+  await select.selectOption("doubao-seedance-2.5");
+  await upload(Array.from({ length: 11 }, (_, i) => ({ ...image, name: i + ".png" })));
+  await page.getByText("参考图片（11/30）").waitFor();
+  await select.selectOption(flashId);
+  await page.getByText("参考图片（11/10）").waitFor();
+  await page.getByText(/Flash.*最多支持 10 张参考图片/).waitFor();
+  assert.equal(await button("开始生成").isDisabled(), true);
+  assert.equal(await button("加入批量任务").isDisabled(), true);
+  await select.selectOption("doubao-seedance-2.5");
+  assert.equal(await button("开始生成").isEnabled(), true);
+  assert.equal(stages.length + posts.length, 0);
+});
 
 browserTest("quotes update before submission and include only the queued drafts in the batch confirmation", async t => {
   const pro = { ...model, id: "doubao-seedance-2.5", label: "Seedance 2.5", maxDuration: 30, resolutions: ["720p", "1080p"] };

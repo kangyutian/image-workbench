@@ -70,6 +70,16 @@ function formatImageSize(size: number) {
   return size >= 1024 * 1024 ? `${(size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
 }
 
+function referenceCountError(draft: VideoDraft, limits?: VolcanoVideoCapabilities["models"][number]) {
+  if (!limits) return "";
+  const counts = { image: draft.referenceImages.length, video: 0, audio: 0 };
+  for (const ref of draft.references) counts[ref.type]++;
+  if (counts.image > limits.maxImages) return `${limits.label} 最多支持 ${limits.maxImages} 张参考图片，请移除多余图片或切换模型。`;
+  if (counts.video > limits.maxVideos) return `${limits.label} 最多支持 ${limits.maxVideos} 个参考视频，请移除多余视频或切换模型。`;
+  if (counts.audio > limits.maxAudios) return `${limits.label} 最多支持 ${limits.maxAudios} 段参考音频，请移除多余音频或切换模型。`;
+  return "";
+}
+
 function referenceVideoDurationError(
   model: VolcanoVideoModelId,
   references: VideoReference[],
@@ -182,7 +192,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const durationOptions = Array.from({ length: maxDuration - minDuration + 1 }, (_, index) => index + minDuration);
   const canSeeCosts = Boolean(onShowCosts);
   const quoteConfig = canSeeCosts && capabilities?.configured && capabilities.provider === "cme" ? capabilities : null;
-  const quote = quoteConfig && !needsUpload ? estimateVideo(editor, quoteConfig, assetChoices) : null;
+  const overLimit = referenceCountError(editor, modelInfo);
+  const quote = quoteConfig && !needsUpload && !overLimit ? estimateVideo(editor, quoteConfig, assetChoices) : null;
   const payBps = quoteConfig?.estimatePricing?.payBps;
   const quoteNote = [
     videoCount ? "含视频输入" : "无视频输入",
@@ -374,7 +385,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     if (draft.references.some(ref => ref.assetId && !assetChoices.some(asset => asset.id === ref.assetId && asset.kind === ref.type))) {
       return assetError || "参考素材不存在或无权访问，请刷新素材列表或重新上传。";
     }
-    return referenceError(draft) || referenceVideoDurationError(draft.model, draft.references, assetChoices, limits);
+    return referenceCountError(draft, limits) || referenceError(draft) || referenceVideoDurationError(draft.model, draft.references, assetChoices, limits);
   }
 
   function addDraft() {
@@ -607,7 +618,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
           if (!nextModel) return;
           changeEditor({
             model: next,
-            resolution: nextModel.resolutions.includes(resolution) ? resolution : nextModel.resolutions[0],
+            resolution: nextModel.resolutions.includes(resolution) ? resolution
+              : nextModel.resolutions.includes("720p") ? "720p" : nextModel.resolutions[0],
             duration: duration === -1 ? -1 : Math.min(nextModel.maxDuration, Math.max(nextModel.minDuration, duration)),
           });
         }}>
@@ -655,6 +667,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       </section>}
       </div>
       {submissionNotice(editor)}
+      {overLimit && <p role="alert" className="volcano-video-task-error">{overLimit}</p>}
       <footer className="volcano-video-form-footer">
         <span>{drafts.length ? `${drafts.length} 个批量草稿 · ` : ""}{capabilities?.teamGallery && "成片和账号名将对所有已开通火山视频的同事可见。"}</span>
         {quoteConfig && !editor.pending && <output className="volcano-estimate" aria-label="本次预估费用" aria-live="polite" aria-atomic="true">
@@ -663,8 +676,8 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
           <small>{quote ? quoteNote : needsUpload ? "请先补充参考素材" : "请检查生成参数、单价和参考视频时长"}</small>
         </output>}
         <div>
-          <button className="secondary" type="button" disabled={locked || needsUpload || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
-          <button className="primary" type="submit" disabled={locked || !!storageError || !capabilities?.configured || !modelInfo || !hasContent || needsUpload}>
+          <button className="secondary" type="button" disabled={locked || needsUpload || !!overLimit || drafts.length >= 10} onClick={addDraft}>加入批量任务</button>
+          <button className="primary" type="submit" disabled={locked || !!storageError || !capabilities?.configured || !modelInfo || !hasContent || needsUpload || !!overLimit}>
             {submitting ? <Loader2 className="spin" size={17} /> : <Play size={16} fill="currentColor" />}{submitting ? "提交中" : "开始生成"}
           </button>
         </div>

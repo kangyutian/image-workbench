@@ -11,9 +11,11 @@ export const VOLCANO_VIDEO_MODELS = Object.freeze({
 
 export const CME_VIDEO_API_BASE_URL = "https://zhenze-huhehaote.cmecloud.cn";
 const cmeModelIds = {
-  // MoMA's /v1/models includes a gdmz/ prefix that the video creation endpoint rejects.
+  // MoMA's video API lists Flash even when /v1/models omits it, and rejects the catalog's gdmz/ prefix.
+  // https://ecloud.10086.cn/op-help-center/doc/article/100962
   "doubao-seedance-2.0": "doubao-seedance-2.0",
   "doubao-seedance-2.5": "doubao-seedance-2.5",
+  "doubao-seedance-2.5-flash": "doubao-seedance-2.5-flash",
 };
 export const CME_VIDEO_MODELS = Object.freeze(Object.fromEntries(Object.entries(VOLCANO_VIDEO_MODELS).map(
   ([id, model]) => [id, Object.freeze({ ...model, apiModelId: cmeModelIds[id] || null })],
@@ -274,6 +276,10 @@ export function createVolcanoVideoClient({
       const error = new Error(payload?.error?.message || payload?.message || `火山方舟视频请求失败（HTTP ${response.status}）。`);
       error.statusCode = response.status;
       error.providerCode = payload?.error?.code || null;
+      if (base === CME_VIDEO_API_BASE_URL && body?.model === "doubao-seedance-2.5-flash"
+        && (error.providerCode === "InvalidEndpointOrModel.NotFound" || /model not found/i.test(error.message))) {
+        error.message = "移动云当前无法提供 Seedance 2.5 Flash，请管理员核对该账号的模型订购状态和 Key 权限。";
+      }
       throw error;
     }
     return payload;

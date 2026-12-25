@@ -10,7 +10,7 @@ const outputFps = 24;
 // https://docs.volcengine.com/docs/ark/create-video-generation-task-api
 function pixelRange(model: string, resolution: string, ratio: string) {
   const sizes = resolution === "480p"
-    ? [model === "doubao-seedance-2.5" ? 854 * 480 : 864 * 496, 752 * 560, 640 * 640, 992 * 432]
+    ? [model.startsWith("doubao-seedance-2.5") ? 854 * 480 : 864 * 496, 752 * 560, 640 * 640, 992 * 432]
     : resolution === "720p" ? [1280 * 720, 1112 * 834, 960 * 960, 1470 * 630]
     : resolution === "1080p" ? [1920 * 1080, 1664 * 1248, 1440 * 1440, 2206 * 946] : null;
   if (!sizes) return null;

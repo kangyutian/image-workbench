@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CME_VIDEO_MODELS, validateVolcanoVideoInput, volcanoVideoPayloadFor } from './volcanoVideo.mjs';
+import { CME_VIDEO_API_BASE_URL, CME_VIDEO_MODELS, createVolcanoVideoClient, validateVolcanoVideoInput, volcanoVideoPayloadFor } from './volcanoVideo.mjs';
 const image = (i) => ({stagedUploadId: `upload_${i}`, mimeType:'image/png', size:3, fileName:`${i}.png`});
 const base = { model:'doubao-seedance-2.0', prompt:'show product', ratio:'9:16', duration:5, resolution:'720p', generateAudio:true };
 test('MoMA video submissions use generation IDs, independent of catalog prefixes and Ark versions', () => {
@@ -12,6 +12,41 @@ test('MoMA video submissions use generation IDs, independent of catalog prefixes
   assert.equal(payload.safety_identifier, 'attempt-1');
   assert.equal(volcanoVideoPayloadFor({ ...base, model: 'doubao-seedance-2.5' }, '', '', [], [], CME_VIDEO_MODELS).model, 'doubao-seedance-2.5');
   assert.equal(volcanoVideoPayloadFor(base).model, 'doubao-seedance-2-0-260128');
+});
+test('MoMA Flash model rejection includes subscription guidance without resubmitting or changing channels', async () => {
+  const calls = [];
+  const client = createVolcanoVideoClient({
+    apiKey: 'test-only', baseUrl: CME_VIDEO_API_BASE_URL,
+    fetchImpl: async (url, options) => {
+      calls.push([url, options.method, JSON.parse(options.body).model]);
+      return Response.json({ error: { code: 'InvalidEndpointOrModel.NotFound', message: 'Model Not Found' } }, { status: 404 });
+    },
+  });
+  const body = volcanoVideoPayloadFor({ ...base, model: 'doubao-seedance-2.5-flash' }, '', '', [], [], CME_VIDEO_MODELS);
+  await assert.rejects(client.createTask(body), { statusCode: 404, providerCode: 'InvalidEndpointOrModel.NotFound', message: /移动云.*Flash.*订购/ });
+  assert.deepEqual(calls, [['https://zhenze-huhehaote.cmecloud.cn/api/v3/contents/generations/tasks', 'POST', 'doubao-seedance-2.5-flash']]);
+});
+test('MoMA Flash uses the documented model ID and enforces its own output and reference limits', () => {
+  const model = 'doubao-seedance-2.5-flash';
+  const input = { ...base, model, duration: 30, referenceImages: [image(1)] };
+  const signed = 'https://example.com/workbench/_provider/video-images/task-1/0?token=abc.def';
+  const payload = volcanoVideoPayloadFor(input, 'attempt', '', [signed], [], CME_VIDEO_MODELS);
+  assert.equal(payload.model, model);
+  assert.equal(payload.content[1].image_url.url, signed);
+  assert.equal(payload.content[1].role, 'reference_image');
+  assert.equal(payload.duration, 30);
+  assert.equal(payload.resolution, '720p');
+  assert.equal('draft' in payload, false);
+  const check = changes => validateVolcanoVideoInput({ ...input, ...changes }, null, CME_VIDEO_MODELS);
+  assert.deepEqual(check({ resolution: '480p', duration: -1 }), []);
+  assert.deepEqual(check({ duration: 4 }), []);
+  for (const changes of [{ resolution: '1080p' }, { duration: 31 }, { duration: 3 }]) assert.ok(check(changes).length);
+  for (const [type, max] of [['image', 10], ['video', 5], ['audio', 5]]) {
+    const references = Array.from({ length: max - Number(type === 'image') }, (_, i) => ({ type, url: 'https://example.org/' + i }));
+    assert.deepEqual(check({ references }), []);
+    assert.ok(check({ references: [...references, references[0]] }).length);
+  }
+  assert.equal(CME_VIDEO_MODELS['doubao-seedance-2.0-mini'].apiModelId, null);
 });
 test('reference images retain ordering and reference role', () => {
   const input = {...base, referenceImages:[image(1), image(2)]};
