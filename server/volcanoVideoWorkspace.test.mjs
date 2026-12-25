@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { buildSync } from "esbuild";
@@ -54,6 +55,7 @@ async function setup(t, options = {}) {
   });
   await page.route("**/*", async route => {
     const req = route.request(), path = new URL(req.url()).pathname;
+    if (options.result && /\/tasks\/[^/]+\/(media|poster)$/.test(path)) return options.result(route);
     const reply = (json, status = 200) => route.fulfill({ status, json });
     if (path === "/") return route.fulfill({ contentType: "text/html", body: '<meta charset="utf-8"><main></main><script src="/client.js"></script>' });
     if (path === "/client.js") return route.fulfill({ contentType: "text/javascript", body: bundle });
@@ -155,6 +157,76 @@ browserTest("history shows the completion count used for pricing, even when the 
   assert.equal(await usage.count(), 2);
   for (const text of await usage.allInnerTexts()) assert.match(text, /731,025 tokens.*¥45\.03/);
   assert.match(await usage.nth(1).innerText(), /800,000 tokens/);
+});
+
+browserTest("personal history loads covers only, retries a failed range and saves the exact video once", async t => {
+  const bytes=Buffer.alloc(1150000);
+  for(let i=0;i<bytes.length;i++) bytes[i]=i%251;
+  const requests=[];
+  let covers=0;
+  const {page,posts,button}=await setup(t,{
+    tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    result:route=>{
+      const req=route.request();
+      if(req.url().includes("/poster?")) { covers++; return route.fulfill({contentType:"image/png",body:image.buffer}); }
+      const headers=req.headers();
+      requests.push(headers);
+      const match=/^bytes=(\d+)-(\d+)$/.exec(headers.range);
+      if(!match || requests.length===2) return route.abort();
+      const start=Number(match[1]),end=Math.min(Number(match[2]),bytes.length-1);
+      return route.fulfill({status:206,headers:{etag:'"v1"',"content-range":"bytes "+start+"-"+end+"/"+bytes.length},
+        contentType:"video/mp4",body:bytes.subarray(start,end+1)});
+    },
+  });
+  const play=button("播放我的成片");
+  await play.scrollIntoViewIfNeeded();
+  await page.waitForFunction(()=>document.querySelector(".my-video-preview img")?.naturalWidth>0);
+  assert.equal(covers,1);
+  assert.equal(await page.locator(".my-video-preview video").count(),0);
+  assert.equal(requests.length,0);
+  const saved=page.waitForEvent("download",{timeout:8000});
+  await button("下载视频").click();
+  const download=await saved;
+  assert.equal(download.suggestedFilename(),"seedance-task-1.mp4");
+  assert.deepEqual(await readFile(await download.path()),bytes);
+  assert.ok(requests.every(headers=>headers["x-workbench-account"]==="account-A"));
+  assert.ok(requests.slice(1).every(headers=>headers["if-range"]==='"v1"'));
+  assert.equal(requests.filter(headers=>headers.range===requests[0].range).length,1);
+  assert.equal(requests.filter(headers=>headers.range===requests[1].range).length,2);
+  assert.equal(posts.length,0);
+  await play.click();
+  assert.match(await page.locator(".my-video-preview video").getAttribute("src"),/task-1\/media\?v=/);
+});
+
+browserTest("download progress survives filtering and pause, and is discarded on account switch", async t => {
+  const requests=[];
+  const {page,button,posts}=await setup(t,{
+    tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    result:route=>{
+      if (route.request().url().includes("/poster?")) return route.abort();
+      requests.push(route.request().headers());
+      return route.abort();
+    },
+  });
+  const first=page.waitForRequest(req=>req.url().includes("/media?download"));
+  await button("下载视频").click();
+  await first;
+  const filter=page.getByLabel("筛选任务状态");
+  await filter.selectOption("error");
+  await filter.selectOption("done");
+  await button("暂停下载").click();
+  await button("继续下载").waitFor();
+  const resumed=page.waitForRequest(req=>req.url().includes("/media?download"));
+  await button("继续下载").click();
+  await resumed;
+  await page.evaluate(()=>window.show("account-B"));
+  await button("下载视频").waitFor();
+  assert.equal(await page.getByLabel("视频下载进度").count(),0);
+  const count=requests.length;
+  await page.waitForTimeout(550);
+  assert.equal(requests.length,count);
+  assert.ok(requests.every(headers=>headers["x-workbench-account"]==="account-A"));
+  assert.equal(posts.length,0);
 });
 
 browserTest("the separate team gallery labels and filters videos without adding them to personal tasks", async t => {

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import ffmpeg from "ffmpeg-static";
 import { randomUUID, scryptSync } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -47,6 +48,7 @@ test("Seedance gallery shares finished videos separately and keeps original task
   await Promise.race([once(server.stdout,"data"),once(server,"exit").then(()=>assert.fail("server failed to start"))]);
   const base="http://127.0.0.1:"+port;
   assert.equal((await fetch(base+gallery)).status,401);
+  assert.equal((await fetch(base+endpoint+"/movie-0/poster")).status,401);
   let adminCookie;
   for (const [i,user] of users.entries()) {
     const login=await fetch(base+"/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -74,7 +76,26 @@ test("Seedance gallery shares finished videos separately and keeps original task
       const media=await read(task.results[0].url,{Range:"bytes=0-5"});
       assert.equal(detail.status,i===j?200:404);
       assert.equal(media.status,i===j?206:404);
-      if(i===j)assert.equal(await media.text(),"test-"+i);
+      if(i===j) {
+        assert.equal(await media.text(),"test-"+i);
+        const etag=media.headers.get("etag");
+        assert.match(etag,/^"[^"]+"$/);
+        assert.equal(media.headers.get("content-disposition"),null);
+        const url=task.results[0].url+"?download=1";
+        const part=await read(url,{Range:"bytes=2-4","If-Range":etag});
+        assert.equal(part.status,206);
+        assert.equal(part.headers.get("content-range"),"bytes 2-4/6");
+        assert.equal(part.headers.get("etag"),etag);
+        assert.equal(part.headers.get("content-disposition"),'attachment; filename="seedance-'+task.id+'.mp4"');
+        assert.equal(await part.text(),"st-");
+        const changed=await read(url,{Range:"bytes=2-4","If-Range":'"old"'});
+        assert.equal(changed.status,200);
+        assert.equal(await changed.text(),"test-"+i);
+        assert.equal((await read(url,{Range:"bytes=6-"})).status,416);
+        assert.equal((await read(url,{"X-Workbench-Account":users[(i+1)%users.length].accountId})).status,412);
+      } else {
+        assert.equal((await read(endpoint+"/"+task.id+"/poster")).status,404);
+      }
       const shared=await read(gallery+"/"+task.id+"/media",{Range:"bytes=0-5"});
       assert.equal(shared.status,i===j?404:206);
       if(shared.status===206) assert.equal(await shared.text(),"test-"+j);
@@ -82,10 +103,18 @@ test("Seedance gallery shares finished videos separately and keeps original task
     }
     assert.equal((await read(endpoint,{"X-Workbench-Account":users[(i+1)%users.length].accountId})).status,412);
     if(user.username==="member") {
+      const file=join(data,"volcano-video-results",tasks[i].id+".mp4");
+      execFileSync(ffmpeg,["-v","error","-y","-f","lavfi","-i","color=c=blue:s=96x96:r=12","-t","1","-an","-c:v","libx264",file],{windowsHide:true});
+      const poster=await read(endpoint+"/"+tasks[i].id+"/poster?v=1");
+      assert.equal(poster.status,200);
+      assert.equal(poster.headers.get("content-type"),"image/jpeg");
+      assert.match(poster.headers.get("cache-control"),/private, no-store/);
+      assert.ok((await poster.arrayBuffer()).byteLength>0);
       const update=modules=>fetch(base+"/admin/users/member/modules",{method:"PATCH",
         headers:{cookie:adminCookie,"Content-Type":"application/json"},body:JSON.stringify({modules})});
       assert.equal((await update(["image"])).status,200);
-      for(const path of [gallery, gallery+"/movie-0/media", gallery+"/movie-0/poster"]) {
+      for(const path of [gallery, gallery+"/movie-0/media", gallery+"/movie-0/poster",
+        endpoint+"/"+tasks[i].id+"/poster", tasks[i].results[0].url+"?download=1"]) {
         assert.equal((await read(path)).status,403);
       }
       assert.equal((await update(["official-video"])).status,200);

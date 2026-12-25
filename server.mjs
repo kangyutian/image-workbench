@@ -2312,12 +2312,27 @@ function handleVolcanoVideoTaskGet(req, res, owner) {
   sendJson(res, 200, { task: publicVideoTask(task,owner) });
 }
 
-function handleVolcanoVideoMedia(req, res, owner) {
-  const id = decodeURIComponent(new URL(req.url, "http://localhost").pathname.match(/^\/workbench\/volcano-video\/tasks\/([^/?]+)\/media$/)?.[1] || "");
+async function handleVolcanoVideoMedia(req, res, owner, id, resource) {
   const task = taskStore.get(id);
   if (!isVolcanoVideoTask(task) || !ownsTask(task, owner) || task.status !== "done") return sendJson(res, 404, { message: "视频结果不存在。" });
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) return sendJson(res, 404, { message: "视频结果不存在。" });
-  streamVolcanoVideo(req, res, join(volcanoVideoResultsRoot, `${id}.mp4`));
+  const path = join(volcanoVideoResultsRoot, `${id}.mp4`);
+  if (resource === "media") {
+    const download = new URL(req.url, "http://localhost").searchParams.get("download") === "1";
+    return streamVolcanoVideo(req, res, path, download ? `seedance-${id}.mp4` : null);
+  }
+  try {
+    const file = statSync(path, { throwIfNoEntry: false });
+    if (!file?.isFile() || !file.size) return sendJson(res, 404, {message:"视频结果不存在或已过期。"});
+    await sendVolcanoPoster(res, { path, version: file.mtimeMs });
+  } catch {
+    sendJson(res, 503, {message:"暂时无法加载视频封面。"});
+  }
+}
+
+async function sendVolcanoPoster(res, entry) {
+  const bytes = await galleryPoster(entry);
+  res.writeHead(200, {"Content-Type":"image/jpeg", "Content-Length":bytes.length, "X-Content-Type-Options":"nosniff"});
+  res.end(bytes);
 }
 
 async function handleVideoGallery(req, res, id, resource) {
@@ -2328,18 +2343,23 @@ async function handleVideoGallery(req, res, id, resource) {
     const entry = videoGallery.get(viewer, id);
     if (!entry) return sendJson(res, 404, {message: "视频不存在或已过期。"});
     if (resource === "media") return streamVolcanoVideo(req, res, entry.path);
-    const bytes = await galleryPoster(entry);
-    res.writeHead(200, {"Content-Type":"image/jpeg", "Content-Length":bytes.length, "X-Content-Type-Options":"nosniff"});
-    res.end(bytes);
+    await sendVolcanoPoster(res, entry);
   } catch {
     sendJson(res, 503, {message: "暂时无法加载团队成片，请稍后刷新。"});
   }
 }
 
-function streamVolcanoVideo(req, res, path) {
+async function streamVolcanoVideo(req, res, path, downloadName) {
+  let file;
   try {
-    const size = statSync(path).size;
-    const range = req.headers.range;
+    // Results are published by atomic rename. A replacement, even of the same
+    // length, must invalidate any ranges already collected by a downloader.
+    file = await openFile(path, "r");
+    const { size, ino, mtimeMs, ctimeMs } = await file.stat();
+    if (res.destroyed) return;
+    const etag = '"' + createHash("sha256").update([ino, size, mtimeMs, ctimeMs].join(":")).digest("hex") + '"';
+    const validator = req.headers["if-range"];
+    const range = !validator || validator === etag ? req.headers.range : undefined;
     let start = 0;
     let end = size - 1;
     let status = 200;
@@ -2367,17 +2387,23 @@ function streamVolcanoVideo(req, res, path) {
     res.writeHead(status, {
       "content-type": "video/mp4",
       "content-length": end - start + 1,
+      etag,
+      ...(downloadName ? { "content-disposition": `attachment; filename="${downloadName}"` } : {}),
       "accept-ranges": "bytes",
       ...(status === 206 ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
-      "cache-control": "private, no-store",
+      "cache-control": "private, no-store, no-transform",
       "x-content-type-options": "nosniff",
     });
-    const stream = createReadStream(path, { start, end });
+    const stream = file.createReadStream({ start, end });
+    file = undefined; // the stream now owns the descriptor
     stream.on("error", () => res.destroy());
     res.on("close", () => stream.destroy());
     stream.pipe(res);
   } catch {
+    if (res.headersSent) return res.destroy();
     sendJson(res, 404, { message: "视频结果不存在或已过期。" });
+  } finally {
+    if (file) await file.close().catch(() => {});
   }
 }
 
@@ -3622,9 +3648,10 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
-  if (req.url?.match(/^\/workbench\/volcano-video\/tasks\/[^/?]+\/media(?:\?[^#]*)?$/) && req.method === "GET") {
+  const videoResult = req.url?.match(/^\/workbench\/volcano-video\/tasks\/([A-Za-z0-9_-]{1,100})\/(media|poster)(?:\?[^#]*)?$/);
+  if (videoResult && req.method === "GET") {
     const user = requireVolcanoVideoUser(req, res);
-    if (user) handleVolcanoVideoMedia(req, res, user);
+    if (user) void handleVolcanoVideoMedia(req, res, user, videoResult[1], videoResult[2]);
     return;
   }
 

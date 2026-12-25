@@ -1,5 +1,6 @@
 import { FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowDown, Download, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
+import { AlertTriangle, ArrowDown, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
+import { useVideoDownloads } from "./VolcanoVideoDownload";
 import { listVideoReferences, uploadVideoReference as uploadVideoReferenceAsset, type LibraryAsset } from "./lib/assetApi";
 import { formatVideoCost, PersonalCosts } from "./VolcanoCosts";
 import { jumpToVideos, VolcanoTeamGallery } from "./VolcanoTeamGallery";
@@ -129,6 +130,8 @@ export function VolcanoVideoWorkspace(props: WorkspaceProps) {
 function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onShowCosts }: WorkspaceProps) {
   const [capabilities, setCapabilities] = useState<VolcanoVideoCapabilities | null>(null);
   const [tasks, setTasks] = useState<VolcanoVideoTask[]>([]);
+  const [playingTask, setPlayingTask] = useState("");
+  const downloadButton = useVideoDownloads(draftScope);
   const { state, update, storageError, retryStorage, active } = useVideoDraftStorage(draftScope);
   const [placeholder] = useState(() => newVideoDraft());
   const { editor, drafts } = state || { editor: placeholder, drafts: [] };
@@ -696,7 +699,10 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
         <div className="volcano-history-controls">
           {capabilities?.teamGallery && <button className="secondary video-section-link" type="button"
             onClick={() => jumpToVideos("team-videos")}><ArrowDown size={15}/>查看团队成片</button>}
-          <select aria-label="筛选任务状态" value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value as typeof historyFilter)}>
+          <select aria-label="筛选任务状态" value={historyFilter} onChange={(event) => {
+            setPlayingTask("");
+            setHistoryFilter(event.target.value as typeof historyFilter);
+          }}>
             <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="uncertain">提交待核对</option><option value="error">失败或待恢复</option>
           </select>
           <button className="icon-button" type="button" title="刷新任务" aria-label="刷新任务" onClick={() => void refreshTasks().catch((cause) => setError(cause instanceof Error ? cause.message : "刷新失败。"))}><RefreshCw size={17} /></button>
@@ -726,11 +732,17 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
               {task.missingReferences && !task.submissionUncertain && <button className="secondary" type="button" disabled={locked} onClick={() => reuseSettings(task)}>复用提示词和参数</button>}
               {task.submissionUncertain && !task.reviewClosedAt && <button className="secondary" type="button" disabled={!!busyTaskId} onClick={() => void reconcile(task.id)}><RefreshCw size={15} />核对上游状态</button>}
               {canRetryOrResume(task) && <button className="secondary" type="button" disabled={busyTaskId === task.id || (!task.resumeAvailable && activeTasks)} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
-              {task.results[0]?.url && <a className="secondary" href={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} download><Download size={15} />下载视频</a>}
+              {task.results[0]?.url && downloadButton(task)}
             </div>
           </div>
           {task.results[0]?.url ? <figure className="my-video-preview">
-            <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls preload="metadata" playsInline />
+            {playingTask === task.id
+              ? <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls autoPlay playsInline />
+              : <button type="button" className="volcano-video-player" aria-label="播放我的成片" onClick={() => setPlayingTask(task.id)}>
+                  <img loading="lazy" alt="" src={`/workbench/volcano-video/tasks/${encodeURIComponent(task.id)}/poster?v=${encodeURIComponent(task.updatedAt || task.createdAt)}`}
+                    onError={event => { event.currentTarget.hidden = true; }}/>
+                  <span><Play size={17} fill="currentColor"/></span>
+                </button>}
             <figcaption>我的成片 · <strong>{username}</strong></figcaption>
           </figure> : <div className="volcano-video-output"><Video size={25} /><span>{task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
         </article>)}
