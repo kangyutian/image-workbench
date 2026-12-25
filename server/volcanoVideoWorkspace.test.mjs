@@ -357,6 +357,22 @@ browserTest("local blobs and editor settings survive reload and stay separate ac
   await page.getByText("6.0 MB").waitFor();
 });
 
+browserTest("inserting a reference preserves a new text selection before the next frame", async t => {
+  const { page, prompt } = await setup(t);
+  await prompt.fill("@");
+  const option = page.getByRole("option", {name:/照片/});
+  await option.waitFor();
+  const selection = await option.evaluate(async button => {
+    button.click();
+    await Promise.resolve();
+    const field = document.querySelector("#volcano-prompt");
+    field.select();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return [field.value, field.selectionStart, field.selectionEnd];
+  });
+  assert.deepEqual(selection, ["@图片1", 0, 4]);
+});
+
 browserTest("mixed references stay in their own sections and mentions follow library images when uploads shift", async t => {
   const { page, prompt, upload, button, expectPrompt } = await setup(t);
   await prompt.fill("@");

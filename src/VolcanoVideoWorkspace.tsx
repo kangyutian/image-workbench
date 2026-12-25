@@ -1,4 +1,4 @@
-import { FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
 import { useVideoDownloads } from "./VolcanoVideoDownload";
 import { listVideoReferences, type LibraryAsset } from "./lib/assetApi";
@@ -171,6 +171,16 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const assetRequest = useRef(0);
   const [mention, setMention] = useState<{ start: number; end: number; query: string } | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const mentionCaret = useRef<{ text: string; cursor: number } | null>(null);
+  // Restore the caret during this edit's commit. Waiting a frame can overwrite a new selection.
+  useLayoutEffect(() => {
+    const pending = mentionCaret.current;
+    mentionCaret.current = null;
+    const el = promptRef.current;
+    if (!pending || !el || el.value !== pending.text) return;
+    el.focus();
+    el.setSelectionRange(pending.cursor, pending.cursor);
+  }, [editor]);
   const firstFrameInputRef = useRef<HTMLInputElement | null>(null);
   const videoReferenceInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -259,15 +269,9 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     const label = numberedReferences({ ...editor, references: next })[next.length - 1].label;
     const text = prompt.slice(0, selection.start) + label + prompt.slice(selection.end);
     if (text.length > 2000) throw new Error("插入素材后提示词超过 2000 字，请先精简。");
+    mentionCaret.current = { text, cursor: selection.start + label.length };
     changeEditor({ references: next, prompt: text });
     setMention(null);
-    requestAnimationFrame(() => {
-      const el = promptRef.current;
-      if (!el || el.value !== text) return;
-      const cursor = selection.start + label.length;
-      el.focus();
-      el.setSelectionRange(cursor, cursor);
-    });
   }
 
   async function selectMention(asset: LibraryAsset) {
