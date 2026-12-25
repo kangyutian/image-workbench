@@ -2915,6 +2915,40 @@ async function updateCostAccess(req, res, accountId) {
   }
 }
 
+function costReportFor(actor, scope, month, users) {
+  return volcanoReport({
+    actor, scope, month, users,
+    entries:usageLedger.videoEntries(scope==="self" ? actor.accountId : null),
+    getTask:id=>taskStore.get(id),
+  });
+}
+
+async function saveVolcanoCostRemark(req, res) {
+  const actor = requireVolcanoVideoUser(req, res);
+  if (!actor) return;
+  if (!costScopeAllowed(actor, "team")) return sendJson(res, 403, {message:"没有团队费用查看权限。"});
+  try {
+    const { accountId, remark, month } = await readJsonBody(req) ?? {};
+    if (typeof accountId !== "string" || typeof remark !== "string" || remark.length > 32 ||
+        /[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/u.test(remark)) {
+      return sendJson(res, 400, {message:"请输入 32 个字符以内的单行备注。"});
+    }
+    const store = usersStore();
+    const viewer = store.users.find(user => user.accountId === actor.accountId);
+    if (!costScopeAllowed(viewer, "team")) return sendJson(res, 403, {message:"团队费用权限已变更。"});
+    // Include historical rows, but only for accounts visible in this month's report.
+    const report = costReportFor(viewer, "team", month, store.users);
+    if (!report.accounts.some(row => row.accountId === accountId)) return sendJson(res, 404, {message:"未找到对应的费用账号。"});
+    const value = remark.trim();
+    if (value) viewer.volcanoCostRemarks = { ...viewer.volcanoCostRemarks, [accountId]:value };
+    else if (viewer.volcanoCostRemarks) delete viewer.volcanoCostRemarks[accountId];
+    writeUsersStore(store);
+    sendJson(res, 200, {accountId, remark:value});
+  } catch {
+    sendJson(res, 400, {message:"未能保存备注，请刷新页面后重试。"});
+  }
+}
+
 function handleVolcanoCosts(req,res) {
   const actor=requireVolcanoVideoUser(req,res);
   if (!actor) return;
@@ -2923,12 +2957,7 @@ function handleVolcanoCosts(req,res) {
   const scope=query.get("scope") ?? "self";
   if (!costScopeAllowed(actor,scope)) return sendJson(res,403,{message:"没有此范围的费用查看权限。"});
   try {
-    const report=volcanoReport({
-      actor,scope,month:query.get("month") ?? undefined,
-      users:scope==="team" ? usersStore().users : [actor],
-      entries:usageLedger.videoEntries(scope==="self" ? actor.accountId : null),
-      getTask:id=>taskStore.get(id),
-    });
+    const report=costReportFor(actor,scope,query.get("month") ?? undefined,scope==="team" ? usersStore().users : [actor]);
     if (actor.role==="admin") report.deductionsConfigured=deductionsConfigured();
     sendJson(res,200,{report});
   } catch {
@@ -3332,6 +3361,10 @@ const httpServer = createServer((req, res) => {
   }
   if (req.url?.match(/^\/workbench\/volcano-video\/costs(?:\?[^#]*)?$/) && req.method==="GET") {
     handleVolcanoCosts(req,res);
+    return;
+  }
+  if (req.url==="/workbench/volcano-video/costs/remarks" && req.method==="PATCH") {
+    void saveVolcanoCostRemark(req,res);
     return;
   }
   if (req.url==="/workbench/volcano-video/costs/reconcile" && req.method==="POST") {

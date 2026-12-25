@@ -140,10 +140,13 @@ export function volcanoReport({entries,getTask,users,actor,scope="self",month,no
   const totals = periods();
   const accounts = new Map();
   const directory = new Map(users.map(u=>[u.accountId,u]));
+  // Remarks belong to the viewer, never to the login or to a billing entry.
+  const remarks = scope === "team" ? directory.get(actor.accountId)?.volcanoCostRemarks : null;
   function account(accountId, owner) {
     if (!accounts.has(accountId)) {
       const user = directory.get(accountId);
       accounts.set(accountId, { accountId, username:user?.username ?? owner, deleted:!user,
+        ...(typeof remarks?.[accountId] === "string" ? { remark:remarks[accountId] } : {}),
         ...periods(), days:new Map(), models:new Map() });
     }
     return accounts.get(accountId);

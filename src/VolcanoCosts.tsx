@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { accountFetch } from "./lib/accountFetch";
-import { ArrowUpRight, ChevronRight, Download, RefreshCw, Wallet } from "lucide-react";
+import { ArrowUpRight, ChevronRight, Download, Pencil, RefreshCw, Wallet } from "lucide-react";
 import type { VolcanoCostAccess, WorkbenchUser } from "./authApi";
 
 type Scope = "self" | "team";
@@ -10,7 +10,7 @@ type Metric = {
 };
 type Periods = { today:Metric; yesterday:Metric; month:Metric; selected:Metric };
 type Account = Periods & {
-  accountId:string; username:string; deleted:boolean;
+  accountId:string; username:string; deleted:boolean; remark?:string;
   days:(Metric & {date:string})[]; models:(Metric & {model:string})[];
 };
 type Report = {
@@ -60,7 +60,8 @@ export function CostPermission({value,label,disabled,onChange}:{
 export function useCosts(actor:string,scope:Scope,month="",revision="") {
   const [tick,setTick]=useState(0);
   const [state,setState]=useState<{key:string;report?:Report;error?:string}>({key:""});
-  const key=[actor,scope,month,revision,tick].join("|");
+  // Refresh in place so editing a name doesn't jump to the top or collapse the breakdown.
+  const key=[actor,scope,month,revision].join("|");
   const refresh=()=>setTick(n=>n+1);
   useEffect(()=>{
     let active=true;
@@ -84,7 +85,7 @@ export function useCosts(actor:string,scope:Scope,month="",revision="") {
     const timer=window.setInterval(visible,60_000);
     document.addEventListener("visibilitychange",visible);
     return ()=>{active=false; controller?.abort(); clearInterval(timer); document.removeEventListener("visibilitychange",visible);};
-  },[actor,scope,month,key]);
+  },[actor,scope,month,key,tick]);
   return {...(state.key===key ? state : {}),refresh};
 }
 
@@ -142,6 +143,82 @@ function Breakdown({row,month}:{row:Account;month:string}) {
   </div>;
 }
 
+function RemarkDialog({row,actor,month,close,saved}:{
+  row:Account; actor:string; month:string; close:()=>void; saved:()=>void;
+}) {
+  const dialog=useRef<HTMLDialogElement>(null);
+  const input=useRef<HTMLInputElement>(null);
+  const [value,setValue]=useState(row.remark ?? "");
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  useEffect(()=>{
+    dialog.current?.showModal();
+    input.current?.select();
+  },[]);
+
+  async function save() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const response=await accountFetch(endpoint+"/remarks",{
+        method:"PATCH", headers:{"Content-Type":"application/json","X-Workbench-Account":actor},
+        body:JSON.stringify({accountId:row.accountId,month,remark:value.trim()}),
+      });
+      const result=await response.json();
+      if (!response.ok || result.accountId!==row.accountId) {
+        setError(result.message || "未能保存备注，请重试。");
+        return;
+      }
+      saved();
+      dialog.current?.close();
+    } catch {
+      setError("未能确认保存结果，请检查网络后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <dialog ref={dialog} className="user-dialog cost-remark-dialog" aria-labelledby="cost-remark-heading"
+    onCancel={event=>{if(busy) event.preventDefault();}} onClose={close}>
+    <form onSubmit={event=>{event.preventDefault();void save();}}>
+      <h2 id="cost-remark-heading">{row.remark?"编辑备注":"添加备注"}</h2>
+      <p>工作台账号 <strong>{row.username}{row.deleted && "（已删除）"}</strong></p>
+      <label>账号备注
+        <input ref={input} maxLength={32} value={value} disabled={busy} placeholder="输入中文姓名或备注"
+          aria-describedby="cost-remark-help" onChange={event=>setValue(event.target.value)} />
+      </label>
+      <p id="cost-remark-help">仅你可见，最多 32 个字符。{row.remark && "留空保存可清除备注。"}</p>
+      {error && <p role="alert">{error}</p>}
+      <footer>
+        <button type="button" disabled={busy} onClick={()=>dialog.current?.close()}>取消</button>
+        <button type="submit" disabled={busy || value.trim()===(row.remark ?? "")}>{busy?"保存中…":"保存"}</button>
+      </footer>
+    </form>
+  </dialog>;
+}
+
+function CostRow({row,month,edit}:{row:Account;month:string;edit:()=>void}) {
+  const [open,setOpen]=useState(false);
+  return <div className="cost-row">
+    <div className="cost-grid">
+      <div className="cost-identity">
+        <button className="cost-expand" type="button" aria-expanded={open} onClick={()=>setOpen(!open)}>
+          <ChevronRight size={15}/>{row.username}{row.deleted && "（已删除）"}
+        </button>
+        <button className="cost-remark" type="button" aria-haspopup="dialog" onClick={edit}
+          aria-label={row.remark?"编辑 "+row.username+" 的备注":"给 "+row.username+" 添加备注"}>
+          <Pencil size={13}/>{row.remark || "添加备注"}
+        </button>
+      </div>
+      {[row.today,row.yesterday,row.selected].map((m,i)=><span key={i}><em>{i===2?month:columns[i][1]}</em>
+        {number(m.tokens)}{i<2 && <small>{amount(m)}</small>}</span>)}
+      <b><em>预估费用</em>{amount(row.selected)}{incomplete(row.selected) && row.selected.microCny>0?"*":""}</b>
+    </div>
+    {open && <Breakdown row={row} month={month}/>}
+  </div>;
+}
+
 function Reconciliation({report,actor}:{report:Report;actor:string}) {
   const [model,setModel]=useState("2.0");
   const [busy,setBusy]=useState(false);
@@ -177,8 +254,10 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
   const [scope,setScope]=useState<Scope>(canViewTeam && !personal?"team":"self");
   const [month,setMonth]=useState("");
   const [search,setSearch]=useState("");
+  const [editing,setEditing]=useState<Account|null>(null);
   const {report,error,refresh}=useCosts(user.accountId,scope,month);
-  const rows=report?.accounts.filter(a=>scope==="self" || a.username.toLowerCase().includes(search.toLowerCase().trim())) || [];
+  const query=search.toLowerCase().trim();
+  const rows=report?.accounts.filter(a=>scope==="self" || a.username.toLowerCase().includes(query) || a.remark?.toLowerCase().includes(query)) || [];
   const current=report?.date.slice(0,7);
   const total=filteredTotal(rows,report?.payBps ?? 10000);
   return <section className="cost-page" aria-label="火山费用">
@@ -207,7 +286,7 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
       <section className="cost-sheet">
         <header><h2>{scope==="team"?"账号明细":"我的明细"}</h2>
           <div className="cost-tools">
-            {scope==="team" && <input type="search" aria-label="搜索账号" placeholder="搜索账号" value={search} onChange={e=>setSearch(e.target.value)}/>}
+            {scope==="team" && <input type="search" aria-label="搜索账号或备注" placeholder="搜索账号或备注" value={search} onChange={e=>setSearch(e.target.value)}/>}
             <input type="month" aria-label="明细月份" min="2000-01" max={current} value={month || current}
               onChange={e=>{if(e.target.validity.valid) setMonth(e.target.value);}}/>
             {month && month!==current && <button type="button" onClick={()=>setMonth("")}>回到本月</button>}
@@ -216,15 +295,9 @@ export function VolcanoCosts({user,personal=false}:{user:WorkbenchUser;personal?
         </header>
         {scope==="team" ? <>
           <div className="cost-grid cost-labels"><span>账号 · 用量单位为 tokens</span><span>今日消耗</span><span>昨日消耗</span><span>{report.selectedMonth===current?"本月消耗":report.selectedMonth+" 用量"}</span><span>所选月预估费用</span></div>
-          {rows.map(a=><details key={a.accountId} className="cost-row">
-            <summary className="cost-grid">
-              <strong><ChevronRight size={15}/>{a.username}{a.deleted && "（已删除）"}</strong>
-              {[a.today,a.yesterday,a.selected].map((m,i)=><span key={i}><em>{i===2?report.selectedMonth:columns[i][1]}</em>
-                {number(m.tokens)}{i<2 && <small>{amount(m)}</small>}</span>)}
-              <b><em>预估费用</em>{amount(a.selected)}{incomplete(a.selected) && a.selected.microCny>0?"*":""}</b>
-            </summary>
-            <Breakdown row={a} month={report.selectedMonth}/>
-          </details>)}
+          {rows.map(a=><CostRow key={a.accountId} row={a} month={report.selectedMonth} edit={()=>setEditing(a)}/>)}
+          {editing && <RemarkDialog row={editing} actor={user.accountId} month={report.selectedMonth}
+            close={()=>setEditing(null)} saved={refresh}/>}
           {rows.length===0 && <p>没有匹配的账号。</p>}
         </> : rows.map(a=><Breakdown key={a.accountId} row={a} month={report.selectedMonth}/>)}
         <footer><strong>{report.selectedMonth} {search && scope==="team"?"筛选":"合计"}</strong>
