@@ -16,7 +16,8 @@ let browser, bundle;
 before(async () => {
   if (!executablePath) return;
   const { chromium } = createRequire(import.meta.url)("playwright");
-  browser = await chromium.launch({ executablePath, args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server"] });
+  browser = await chromium.launch({ executablePath, ignoreDefaultArgs: ["--disable-popup-blocking"],
+    args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server"] });
   bundle = buildSync({
     stdin: { loader: "tsx", resolveDir: process.cwd(), contents: `
       import React from "react";
@@ -462,6 +463,7 @@ browserTest("fast download only opens the verified cloud host without a referrer
     tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
     link:route=>route.fulfill({json:{source:"provider",expiresAt:Date.now()+600000,url}})
   });
+  await page.route("https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/**",route=>route.fulfill({status:200}));
   await page.evaluate(()=>{
     window.opened=[];
     document.addEventListener("click",e=>{
@@ -479,6 +481,93 @@ browserTest("fast download only opens the verified cloud host without a referrer
   await page.getByText(/暂时无法获取链接/).waitFor();
   assert.equal(await page.evaluate(()=>window.opened.length),1);
   assert.equal(await button("备用下载").count(),1);
+});
+
+browserTest("slow provider response still saves the video without a popup after user activation expires", async t=>{
+  const url="https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/example.mp4?X-Tos-Signature=test";
+  const {page,button}=await setup(t,{
+    tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    link:async route=>{
+      // A real delay matters here. Page evaluations during the wait can renew user activation.
+      await new Promise(resolve=>setTimeout(resolve,6100));
+      await route.fulfill({json:{source:"provider",expiresAt:Date.now()+600000,url}});
+    }
+  });
+  const transfers=[];
+  const handle=async route=>{
+    const request=route.request();
+    if(request.method()==="HEAD") return route.fulfill({status:403});
+    transfers.push([request.url(),request.headers().referer]);
+    return route.fulfill({contentType:"video/mp4",body:"original",headers:{"Content-Disposition":"attachment; filename=original.mp4"}});
+  };
+  await page.route("https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/**",handle);
+  await page.context().route("https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/**",handle);
+  const waiting=page.waitForEvent("download",{timeout:11000});
+  await button("高速下载").click();
+  const file=await waiting;
+  assert.equal(await readFile(await file.path(),"utf8"),"original");
+  assert.deepEqual(transfers,[[url,undefined]]);
+  assert.equal(page.url(),"https://volcano.invalid/");
+  assert.equal(page.context().pages().length,1);
+});
+
+browserTest("cloud DNS failure downloads the owner's archive and never sends a signed URL in the probe",async t=>{
+  const url="https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/example.mp4?X-Tos-Signature=test";
+  const path="/workbench/volcano-video/tasks/task-1/media?download=1";
+  const server=createServer((req,res)=>{
+    if(req.url!==path) return res.writeHead(404).end();
+    res.writeHead(200,{"Content-Type":"video/mp4","Content-Disposition":"attachment; filename=seedance-task-1.mp4"});
+    res.end("archive");
+  }).listen(0,"127.0.0.1");
+  await once(server,"listening");
+  t.after(()=>server.close());
+  const {page,button}=await setup(t,{
+    origin:"http://127.0.0.1:"+server.address().port,
+    tasks:[{...task,status:"done",results:[{url:path.split("?")[0]}]}],
+    link:route=>route.fulfill({json:{source:"provider",url,expiresAt:Date.now()+600000}})
+  });
+  const cloud=[];
+  await page.route("https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/**",route=>{
+    const req=route.request();
+    cloud.push([req.method(),req.url(),req.headers().referer]);
+    return route.abort("namenotresolved");
+  });
+  await page.route("**/media?download=1",route=>route.continue());
+  const waiting=page.waitForEvent("download",{timeout:5000});
+  await button("高速下载").click();
+  const file=await waiting;
+  assert.equal(await readFile(await file.path(),"utf8"),"archive");
+  assert.deepEqual(cloud,[["HEAD",new URL(url).origin+"/",undefined]]);
+  assert.match(await page.locator(".personal-video-downloads small").innerText(),/存档/);
+  assert.equal(await button("备用下载").count(),1);
+});
+
+browserTest("a stalled cloud probe falls back once and an account change cancels any pending download", async t=>{
+  const url="https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/example.mp4?X-Tos-Signature=test";
+  const {page,button}=await setup(t,{
+    tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    link:route=>route.fulfill({json:{source:"provider",expiresAt:Date.now()+600000,url}})
+  });
+  await page.evaluate(()=>{
+    window.attempts=[];
+    document.addEventListener("click",e=>{
+      if(e.target.tagName==="A"){e.preventDefault();window.attempts.push(e.target.href)}
+    });
+  });
+  const probes=[];
+  await page.route("https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/**",route=>{probes.push(route)});
+  await button("高速下载").click();
+  await page.waitForFunction(()=>window.attempts.length>0,undefined,{timeout:6000});
+  const start=page.waitForRequest(req=>req.method()==="HEAD");
+  await button("高速下载").click();
+  const inFlight=await start;
+  const stopped=page.waitForEvent("requestfailed",req=>req===inFlight);
+  await page.evaluate(()=>window.show("account-B"));
+  await stopped;
+  assert.equal(probes.length,2);
+  assert.deepEqual(await page.evaluate(()=>window.attempts),[
+    "https://volcano.invalid/workbench/volcano-video/tasks/task-1/media?download=1"
+  ]);
 });
 
 browserTest("expired cloud links download from the workbench and remain copyable without clipboard access", async t=>{

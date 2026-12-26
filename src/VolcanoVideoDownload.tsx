@@ -1,9 +1,31 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Download, Link2, Pause, X } from "lucide-react";
 import { requestVideoLink } from "./lib/volcanoVideoApi";
+import { captureAccountGuard } from "./lib/accountFetch";
 import { InvalidVideoDownload, VideoDownload, videoMediaPath } from "./lib/volcanoVideoDownload";
 
 type LinkAction = "download" | "copy";
+
+// The server has checked the signed MP4, but the client can have different DNS or routing.
+// Only test connectivity. An opaque HTTP response (even 403 on the bucket root) is fine.
+async function canReachCloud(url: string, signal: AbortSignal) {
+  const probe = new AbortController();
+  const cancel = () => probe.abort();
+  const timeout = window.setTimeout(cancel, 2500);
+  signal.addEventListener("abort", cancel, {once: true});
+  try {
+    await fetch(new URL(url).origin + "/", {
+      method: "HEAD", mode: "no-cors", credentials: "omit", referrerPolicy: "no-referrer",
+      cache: "no-store", signal: probe.signal,
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+    signal.removeEventListener("abort", cancel);
+  }
+}
 
 export function PersonalVideoDownloads({id, account, children}: {id:string; account:string; children:ReactNode}) {
   const pending = useRef<AbortController>();
@@ -24,6 +46,7 @@ export function PersonalVideoDownloads({id, account, children}: {id:string; acco
     setManual("");
     setNotice("");
     try {
+      const checkAccount = captureAccountGuard();
       const link = await requestVideoLink(id,account,controller.signal);
       controller.signal.throwIfAborted();
       const until = new Date(link.expiresAt).toLocaleString("zh-CN", {
@@ -40,16 +63,20 @@ export function PersonalVideoDownloads({id, account, children}: {id:string; acco
           setNotice("请手动复制，有效至 " + until + "。持链接者可下载。");
         }
       } else {
+        const direct = link.direct && await canReachCloud(link.url, controller.signal);
+        controller.signal.throwIfAborted();
+        checkAccount();
+        // Both servers send an attachment. A new window can be blocked when a slow
+        // link request outlasts the original click's user activation.
         const a = document.createElement("a");
-        a.href = link.url;
+        a.href = link.direct && !direct ? videoMediaPath(id) + "?download=1" : link.url;
         a.rel = "noopener noreferrer";
         a.referrerPolicy = "no-referrer";
-        if (link.direct) a.target = "_blank";
-        else a.download = "seedance-" + id + ".mp4";
+        if (!direct) a.download = "seedance-" + id + ".mp4";
         document.body.appendChild(a);
         a.click();
         a.remove();
-        setNotice((link.direct ? "已请求移动云下载" : "已转用工作台存档") + "。未开始可用备用下载。");
+        setNotice((direct ? "已请求移动云下载" : "已转用工作台存档") + "。未开始可用备用下载。");
       }
     } catch {
       if (pending.current === controller) setNotice("暂时无法获取链接，请使用备用下载。");
