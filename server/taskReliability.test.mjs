@@ -122,6 +122,18 @@ test("task routes preserve partial output, coalesce retries, and fence uncertain
     rows.put({...task,id:"saved-shot",status:"error",predictionIds:["saved"],resumeAvailable:true,
       remixProjectId:"remix",remixShotId:"recover",remixStage:"storyboard",input:{...input,remixStage:"storyboard",remixProjectId:"remix"}});
     rows.put({...task,id:"finished",status:"done",results:[{url:"https://fixture.test/ok"}]});
+    const videos=join(root,"data/volcano-video-results");
+    mkdirSync(videos,{recursive:true});
+    for(const id of ["mine","theirs","unready"]) {
+      const accountId=id==="theirs"?"someone-else":admin.accountId;
+      const owner=id==="theirs"?"guest":username;
+      const status=id==="unready"?"error":"done";
+      db.collection("usage","taskId",()=>({items:[]})).put({taskId:id,owner,accountId,status,
+        provider:"volcano-official",createdAt:task.createdAt,kind:"video"});
+      rows.put({...task,id,kind:"video",input:{provider:"volcano-official"},owner,accountId,status,
+        results:[{url:"/workbench/volcano-video/tasks/"+id+"/media"}]});
+      writeFileSync(join(videos,id+".mp4"),"abcdefghijkl");
+    }
     rows.put({...task,id:"expired",status:"done",kind:"video",input:{provider:"volcano-official"},
       results:[{url:"/workbench/volcano-video/tasks/expired/media"}]});
     db.collection("usage","taskId",()=>({items:[]})).put({taskId:"expired",owner:username,accountId:admin.accountId,
@@ -148,6 +160,33 @@ test("task routes preserve partial output, coalesce retries, and fence uncertain
       assert.equal(read.status,200);
       assert.match(read.headers.get("cache-control") || "",/no-store/);
       assert.match(read.headers.get("vary") || "",/X-Workbench-Account/i);
+    });
+    await t.test("only an authenticated creator can issue a temporary MP4 link, usable without a cookie",async()=>{
+      const route=id=>"/workbench/volcano-video/tasks/"+id+"/download-link";
+      const scope={"X-Workbench-Account":admin.accountId};
+      const origin="http://127.0.0.1:"+port;
+      assert.equal((await fetch(origin+route("mine"),{method:"POST"})).status,401);
+      assert.equal((await request(route("mine"),{},{"X-Workbench-Account":"stale"})).status,412);
+      assert.equal((await request(route("mine"),{})).status,412);
+      for(const id of ["theirs","unready","finished","expired"])
+        assert.equal((await request(route(id),{},scope)).status,404);
+      const link=await request(route("mine"),{},scope);
+      assert.equal(link.status,200);
+      assert.equal(link.source,"workbench");
+      assert.ok(link.expiresAt>Date.now() && link.expiresAt<=Date.now()+1800000);
+      assert.ok(link.url.startsWith("/workbench/volcano-video/downloads/mine?"));
+      const download=(url,options={})=>fetch(origin+url,options);
+      const first=await download(link.url,{headers:{Range:"bytes=2-6"}});
+      assert.equal(first.status,206);
+      assert.match(first.headers.get("content-disposition"),/attachment.*seedance-mine.mp4/);
+      assert.match(first.headers.get("cache-control"),/no-store/);
+      assert.equal(await first.text(),"cdefg");
+      assert.equal((await download(link.url,{method:"HEAD"})).headers.get("content-length"),"12");
+      assert.equal((await download(link.url.replace("mine?","theirs?"))).status,404);
+      assert.equal((await download(link.url+"bad")).status,404);
+      assert.equal((await download(link.url.split("?")[0])).status,404);
+      writeFileSync(join(videos,"mine.mp4"),"different video");
+      assert.equal((await download(link.url)).status,404);
     });
     await t.test("restart during POST requires review without resubmission",async()=>{
       assert.equal((await terminal("ambiguous")).submissionUncertain,true);

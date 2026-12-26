@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { buildSync } from "esbuild";
@@ -7,14 +9,14 @@ import { CME_VIDEO_MODELS } from "./volcanoVideo.mjs";
 import { videoEstimatePricing } from "./volcanoCosts.mjs";
 
 // Optional offline browser suite. Set VOLCANO_TEST_BROWSER to a Chromium executable
-// with Playwright available to Node. Everything, including the document, is intercepted.
+// with Playwright available to Node. Only the native download fixture uses loopback.
 const executablePath = process.env.VOLCANO_TEST_BROWSER;
 const browserTest = executablePath ? test : test.skip;
 let browser, bundle;
 before(async () => {
   if (!executablePath) return;
   const { chromium } = createRequire(import.meta.url)("playwright");
-  browser = await chromium.launch({ executablePath, args: ["--host-resolver-rules=MAP * ~NOTFOUND"] });
+  browser = await chromium.launch({ executablePath, args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server"] });
   bundle = buildSync({
     stdin: { loader: "tsx", resolveDir: process.cwd(), contents: `
       import React from "react";
@@ -59,6 +61,7 @@ async function setup(t, options = {}) {
   });
   await page.route("**/*", async route => {
     const req = route.request(), path = new URL(req.url()).pathname;
+    if (path.endsWith("/download-link") && options.link) return options.link(route);
     if (options.result && /\/tasks\/[^/]+\/(media|poster)$/.test(path)) return options.result(route);
     const reply = (json, status = 200) => route.fulfill({ status, json });
     if (path === "/") return route.fulfill({ contentType: "text/html", body: '<meta charset="utf-8"><main></main><script src="/client.js"></script>' });
@@ -116,7 +119,7 @@ async function setup(t, options = {}) {
   });
   if (options.noStorage) await page.addInitScript(() => Object.defineProperty(window, "indexedDB", { value: undefined }));
   if (options.costs) await page.addInitScript(() => { window.costsEnabled = true; });
-  await page.goto("https://volcano.invalid/");
+  await page.goto(options.origin || "https://volcano.invalid/");
   const prompt = page.getByLabel("提示词", { exact: true });
   const button = name => page.getByRole("button", { name, exact: true });
   const upload = files => page.locator('input[accept="image/*"]').setInputFiles(files);
@@ -287,7 +290,7 @@ browserTest("expired results keep usage but expose no poster, playback or downlo
   await rows.first().waitFor();
   assert.equal(await rows.locator("img,video,a[download]").count(), 0);
   assert.equal(await button("播放我的成片").count(), 0);
-  assert.equal(await button("下载视频").count(), 0);
+  for(const label of ["下载视频","高速下载","复制链接","备用下载"]) assert.equal(await button(label).count(), 0);
   assert.equal(await rows.getByText(/已过期/).count(), 2);
   assert.equal(await rows.getByText(/123 tokens/).count(), 2);
 });
@@ -408,9 +411,9 @@ browserTest("personal history loads covers only, retries a failed range and save
   assert.equal(covers,1);
   assert.equal(await page.locator(".my-video-preview video").count(),0);
   assert.equal(requests.length,0);
-  assert.equal(await page.locator(".my-video-preview").getByRole("button",{name:"下载视频"}).count(),1);
+  assert.equal(await page.locator(".my-video-preview").getByRole("button",{name:"备用下载"}).count(),1);
   const saved=page.waitForEvent("download",{timeout:8000});
-  await button("下载视频").click();
+  await button("备用下载").click();
   const download=await saved;
   assert.equal(download.suggestedFilename(),"seedance-task-1.mp4");
   assert.deepEqual(await readFile(await download.path()),bytes);
@@ -432,6 +435,78 @@ browserTest("personal history loads covers only, retries a failed range and save
   assert.equal(await page.locator(".my-video-preview video").count(),0);
 });
 
+browserTest("only an explicit owner action requests a link, and copy keeps the real expiry", async t => {
+  const requests=[];
+  const url="https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/fixture.mp4?X-Tos-Signature=example";
+  const {page,button,posts}=await setup(t,{
+    tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    link:route=>{
+      requests.push([route.request().method(), route.request().headers()["x-workbench-account"]]);
+      return route.fulfill({json:{source:"provider",expiresAt:Date.now()+600000,url}});
+    }
+  });
+  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{window.copied=text}}}));
+  await button("高速下载").waitFor();
+  assert.equal(requests.length,0);
+  await button("复制链接").click();
+  await page.waitForFunction(()=>window.copied);
+  assert.equal(await page.evaluate(()=>window.copied),url);
+  assert.deepEqual(requests,[["POST","account-A"]]);
+  assert.match(await page.locator(".my-video-preview").innerText(),/已复制.*有效/);
+  assert.equal(posts.length,0);
+});
+
+browserTest("fast download only opens the verified cloud host without a referrer",async t=>{
+  let url="https://ark-acg-cn-beijing.tos-cn-beijing.volces.com/example.mp4?X-Tos-Signature=test";
+  const {page,button}=await setup(t,{
+    tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    link:route=>route.fulfill({json:{source:"provider",expiresAt:Date.now()+600000,url}})
+  });
+  await page.evaluate(()=>{
+    window.opened=[];
+    document.addEventListener("click",e=>{
+      if (e.target.tagName==="A") {
+        e.preventDefault();
+        window.opened.push([e.target.href,e.target.referrerPolicy,e.target.rel]);
+      }
+    });
+  });
+  await button("高速下载").click();
+  await page.waitForFunction(()=>window.opened.length===1);
+  assert.deepEqual(await page.evaluate(()=>window.opened[0]),[url,"no-referrer","noopener noreferrer"]);
+  url="https://example.invalid/other.mp4";
+  await button("高速下载").click();
+  await page.getByText(/暂时无法获取链接/).waitFor();
+  assert.equal(await page.evaluate(()=>window.opened.length),1);
+  assert.equal(await button("备用下载").count(),1);
+});
+
+browserTest("expired cloud links download from the workbench and remain copyable without clipboard access", async t=>{
+  // The native download manager can bypass page route interception.
+  const url="/workbench/volcano-video/downloads/task-1?ticket=fixture";
+  const server=createServer((req,res)=>{
+    if (req.url!==url) return res.writeHead(404).end();
+    res.writeHead(200,{"Content-Type":"video/mp4","Content-Disposition":"attachment; filename=seedance-task-1.mp4"});
+    res.end("valid video");
+  }).listen(0,"127.0.0.1");
+  await once(server,"listening");
+  t.after(()=>server.close());
+  const origin="http://127.0.0.1:"+server.address().port;
+  const {page,button}=await setup(t,{origin,
+    tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    link:route=>route.fulfill({json:{source:"workbench",expiresAt:Date.now()+600000,url}})
+  });
+  await page.route("**/downloads/**",route=>route.continue());
+  const event=page.waitForEvent("download",{timeout:6000});
+  await button("高速下载").click();
+  const download=await event;
+  assert.equal(await readFile(await download.path(),"utf8"),"valid video");
+  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:undefined}));
+  await button("复制链接").click();
+  assert.equal(await page.getByLabel("临时下载链接").inputValue(),origin+url);
+  assert.equal(await button("备用下载").count(),1);
+});
+
 browserTest("download progress survives filtering and pause, and is discarded on account switch", async t => {
   const requests=[];
   const {page,button,posts}=await setup(t,{
@@ -443,7 +518,7 @@ browserTest("download progress survives filtering and pause, and is discarded on
     },
   });
   const first=page.waitForRequest(req=>req.url().includes("/media?download"));
-  await button("下载视频").click();
+  await button("备用下载").click();
   await first;
   const filter=page.getByLabel("筛选任务状态");
   await filter.selectOption("error");
@@ -454,7 +529,7 @@ browserTest("download progress survives filtering and pause, and is discarded on
   await button("继续下载").click();
   await resumed;
   await page.evaluate(()=>window.show("account-B"));
-  await button("下载视频").waitFor();
+  await button("备用下载").waitFor();
   assert.equal(await page.getByLabel("视频下载进度").count(),0);
   const count=requests.length;
   await page.waitForTimeout(550);

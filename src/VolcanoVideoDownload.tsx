@@ -1,6 +1,80 @@
-import { useEffect, useRef, useState } from "react";
-import { Download, Pause, X } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Download, Link2, Pause, X } from "lucide-react";
+import { requestVideoLink } from "./lib/volcanoVideoApi";
 import { InvalidVideoDownload, VideoDownload, videoMediaPath } from "./lib/volcanoVideoDownload";
+
+type LinkAction = "download" | "copy";
+
+export function PersonalVideoDownloads({id, account, children}: {id:string; account:string; children:ReactNode}) {
+  const pending = useRef<AbortController>();
+  const [busy, setBusy] = useState<LinkAction>();
+  const [notice, setNotice] = useState("");
+  const [manual, setManual] = useState("");
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = undefined;
+  }, [account,id]);
+
+  async function handle(action: LinkAction) {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const timer = window.setTimeout(() => controller.abort(), 12_000);
+    setBusy(action);
+    setManual("");
+    setNotice("");
+    try {
+      const link = await requestVideoLink(id,account,controller.signal);
+      controller.signal.throwIfAborted();
+      const until = new Date(link.expiresAt).toLocaleString("zh-CN", {
+        month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit", hour12:false,
+      });
+      const source = link.direct ? "移动云" : "工作台";
+      if (action === "copy") {
+        try {
+          await navigator.clipboard.writeText(link.url);
+          setNotice(source + "链接已复制，有效至 " + until + "。持链接者可下载。");
+        } catch {
+          if (controller.signal.aborted) return;
+          setManual(link.url);
+          setNotice("请手动复制，有效至 " + until + "。持链接者可下载。");
+        }
+      } else {
+        const a = document.createElement("a");
+        a.href = link.url;
+        a.rel = "noopener noreferrer";
+        a.referrerPolicy = "no-referrer";
+        if (link.direct) a.target = "_blank";
+        else a.download = "seedance-" + id + ".mp4";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setNotice((link.direct ? "已请求移动云下载" : "已转用工作台存档") + "。未开始可用备用下载。");
+      }
+    } catch {
+      if (pending.current === controller) setNotice("暂时无法获取链接，请使用备用下载。");
+    } finally {
+      window.clearTimeout(timer);
+      if (pending.current === controller) {
+        pending.current = undefined;
+        setBusy(undefined);
+      }
+    }
+  }
+
+  return <div className="personal-video-downloads">
+    <button className="secondary direct-video-download" type="button" disabled={!!busy} onClick={()=>void handle("download")}>
+      <Download size={14}/>{busy === "download" ? "获取中…" : "高速下载"}
+    </button>
+    <button type="button" className="secondary" title="持有临时链接的人无需登录即可下载，请仅发给可信的人"
+      disabled={!!busy} onClick={()=>void handle("copy")}>
+      <Link2 size={14}/>{busy === "copy" ? "获取中…" : "复制链接"}
+    </button>
+    {children}
+    {notice && <small role="status">{notice}</small>}
+    {manual && <input readOnly aria-label="临时下载链接" value={manual} onFocus={e=>e.currentTarget.select()} />}
+  </div>;
+}
 
 type Job = { file: VideoDownload; controller?: AbortController };
 type Status = { percent: number; retrying?: boolean; message?: string; fallback?: boolean };

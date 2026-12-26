@@ -75,7 +75,22 @@ function scopeHeaders(account?: string): Record<string,string> {
   return account ? { "X-Workbench-Account": account } : {};
 }
 
-import { accountFetch } from "./accountFetch";
+import { accountFetch, accountFetchJson } from "./accountFetch";
+
+export async function requestVideoLink(id:string, account:string, signal:AbortSignal) {
+  const {response,body} = await accountFetchJson("/workbench/volcano-video/tasks/" + encodeURIComponent(id) + "/download-link", {
+    method:"POST", headers:scopeHeaders(account), signal, redirect:"error", mode:"same-origin",
+  });
+  if (!response.ok) throw new Error("视频链接暂不可用");
+  const url = new URL(body.url, location.origin);
+  const local = body.source === "workbench" && url.origin === location.origin &&
+    url.pathname === "/workbench/volcano-video/downloads/" + encodeURIComponent(id) && url.searchParams.has("ticket");
+  const direct = body.source === "provider" && url.origin === "https://ark-acg-cn-beijing.tos-cn-beijing.volces.com";
+  if (!(local || direct) || url.username || url.password || !Number.isFinite(body.expiresAt) || body.expiresAt <= Date.now()) {
+    throw new Error("链接无效或已过期");
+  }
+  return {url:url.href, direct, expiresAt:body.expiresAt as number};
+}
 
 async function request(path: string, init?: RequestInit) {
   const response = await accountFetch(path, {

@@ -67,6 +67,7 @@ import { blocksBindingChange, createVolcanoBindings } from "./server/volcanoVide
 import { createVolcanoAccountKeyStore } from "./server/volcanoVideoAccountKeys.mjs";
 import { RESULT_RETENTION_MS, createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
 import { createVideoGallery, galleryPoster } from "./server/volcanoVideoGallery.mjs";
+import { createVideoLinks, videoFileVersion } from "./server/volcanoDownloadLinks.mjs";
 import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } from "./server/assetLibrary.mjs";
 import { createVideoUploads } from "./server/videoUploads.mjs";
 import { createSignedAssetUrl, createSignedVideoImageUrl, verifySignedAssetToken, verifySignedVideoImage } from "./server/assetAccess.mjs";
@@ -2094,13 +2095,13 @@ function volcanoModelsForCredential(credential) {
   return isCmeVolcanoCredential(credential) ? CME_VIDEO_MODELS : VOLCANO_VIDEO_MODELS;
 }
 
-function volcanoVideoClient(task) {
+function volcanoVideoClient(task, timeoutMs) {
   const cme = isCmeVolcanoCredential(task.volcanoCredential);
   return createVolcanoVideoClient({
     apiKey: volcanoKeyForTask(task),
     ...(cme ? { baseUrl: CME_VIDEO_API_BASE_URL, fetchImpl: cmeVideoFetch } : {}),
     onTiming: timing => console.info("[volcano-video] upstream", JSON.stringify({ taskId:task.id, ...timing })),
-    timeoutMs: Number((cme ? process.env.CME_SEEDANCE_REQUEST_TIMEOUT_MS : process.env.ARK_VIDEO_REQUEST_TIMEOUT_MS) || 240_000),
+    timeoutMs: timeoutMs ?? Number((cme ? process.env.CME_SEEDANCE_REQUEST_TIMEOUT_MS : process.env.ARK_VIDEO_REQUEST_TIMEOUT_MS) || 240_000),
   });
 }
 
@@ -2299,6 +2300,42 @@ function handleVolcanoVideoTaskGet(req, res, owner) {
   sendJson(res, 200, { task: publicVideoTask(task,owner) });
 }
 
+const videoLinks = createVideoLinks({
+  root: volcanoVideoResultsRoot, secret: sessionSecret(),
+  readTask: id => taskStore.get(id),
+  canDownload: accountId => {
+    const user = usersStore().users.find(item => item.accountId === accountId);
+    return Boolean(user && canUseVolcanoVideo(user));
+  },
+  query: task => volcanoVideoClient(task, 4500).getTask(task.providerTaskId),
+});
+
+async function handleVideoLink(req, res, id) {
+  const user = requireVolcanoVideoUser(req, res);
+  if (!user) return;
+  if (!req.headers["x-workbench-account"]) return sendJson(res, 412, {message:"请刷新后重试。"});
+  try {
+    const link = await videoLinks.issue(id, user.accountId);
+    if (!link) return sendJson(res, 404, {message:"成片不存在或已过期。"});
+    return sendJson(res, 200, link);
+  } catch {
+    return sendJson(res, 503, {message:"暂时无法获取链接，请使用备用下载。"});
+  }
+}
+
+function handleSharedVideo(req, res, id) {
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  try {
+    const ticket = new URL(req.url, "http://localhost").searchParams.get("ticket");
+    const entry = videoLinks.verify(id, ticket);
+    if (entry) return sendMediaFile(req, res, entry.path, "video/mp4", "seedance-" + id + ".mp4", entry.version);
+  } catch {
+    // Invalid, revoked and missing links have the same public response.
+  }
+  return sendJson(res, 404, {message:"下载链接无效或已过期，请重新获取。"});
+}
+
 async function handleVolcanoVideoMedia(req, res, owner, id, resource) {
   const task = taskStore.get(id);
   if (!isVolcanoVideoTask(task) || !ownsTask(task, owner) || task.status !== "done") return sendJson(res, 404, { message: "视频结果不存在。" });
@@ -2336,7 +2373,7 @@ async function handleVideoGallery(req, res, id, resource) {
   }
 }
 
-async function sendMediaFile(req, res, path, mimeType, downloadName) {
+async function sendMediaFile(req, res, path, mimeType, downloadName, expectedVersion) {
   let file;
   try {
     // Results are published by atomic rename. A replacement, even of the same
@@ -2345,8 +2382,10 @@ async function sendMediaFile(req, res, path, mimeType, downloadName) {
     const stats = await file.stat();
     if (res.destroyed) return;
     if (!stats.isFile() || !stats.size) return sendJson(res, 404, {message: "媒体文件不存在或已过期。"});
-    const { size, ino, mtimeMs, ctimeMs } = stats;
-    const etag = '"' + createHash("sha256").update([ino, size, mtimeMs, ctimeMs].join(":")).digest("hex") + '"';
+    const { size } = stats;
+    const version = videoFileVersion(stats);
+    if (expectedVersion && version !== expectedVersion) return sendJson(res, 404, {message:"成片已更新，请重新获取链接。"});
+    const etag = '"' + version + '"';
     const validator = req.headers["if-range"];
     const range = !validator || validator === etag ? req.headers.range : undefined;
     let start = 0;
@@ -3670,6 +3709,17 @@ const httpServer = createServer((req, res) => {
   if (req.url?.match(/^\/workbench\/volcano-video\/tasks\/[^/?]+\/retry$/) && req.method === "POST") {
     const user = requireVolcanoVideoUser(req, res);
     if (user) void handleVolcanoVideoTaskRetry(req, res, user);
+    return;
+  }
+
+  const videoLink = req.url?.match(/^\/workbench\/volcano-video\/tasks\/([A-Za-z0-9_-]{1,100})\/download-link$/);
+  if (videoLink && req.method === "POST") {
+    void handleVideoLink(req, res, videoLink[1]);
+    return;
+  }
+  const sharedVideo = req.url?.match(/^\/workbench\/volcano-video\/downloads\/([A-Za-z0-9_-]{1,100})(?:\?[^#]*)?$/);
+  if (sharedVideo && ["GET","HEAD"].includes(req.method)) {
+    handleSharedVideo(req, res, sharedVideo[1]);
     return;
   }
 

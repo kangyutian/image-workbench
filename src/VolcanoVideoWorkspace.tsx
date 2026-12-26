@@ -1,6 +1,6 @@
 import { FormEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
-import { useVideoDownloads } from "./VolcanoVideoDownload";
+import { PersonalVideoDownloads, useVideoDownloads } from "./VolcanoVideoDownload";
 import { listVideoReferences, type LibraryAsset } from "./lib/assetApi";
 import { InterruptedUpload, uploadVideoFile, type UploadProgress } from "./lib/videoUploads";
 import { formatVideoCost, PersonalCosts } from "./VolcanoCosts";
@@ -853,7 +853,9 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
                   <span><Play size={17} fill="currentColor"/></span>
                 </button>}
             <figcaption>我的成片 · <strong>{username}</strong>
-              {downloadButton(task.id, task.results[0].url)}
+              {task.status === "done" ? <PersonalVideoDownloads key={draftScope + ":" + task.id} id={task.id} account={draftScope}>
+                {downloadButton(task.id, task.results[0].url, "备用下载")}
+              </PersonalVideoDownloads> : downloadButton(task.id, task.results[0].url)}
             </figcaption>
           </figure> : <div className="volcano-video-output"><Video size={25} /><span>{task.resultExpired ? "视频已过期" : task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
         </article>)}
