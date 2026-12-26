@@ -4,11 +4,10 @@ export interface LibraryAsset {
   shared: boolean; owner: string; createdAt: string; updatedAt: string; canEdit: boolean; url: string;
 }
 
-import { accountFetch } from "./accountFetch";
+import { accountFetchJson } from "./accountFetch";
 
 async function request(path: string, init?: RequestInit) {
-  const response = await accountFetch(path, init);
-  const data = await response.json().catch(() => ({}));
+  const { response, body: data } = await accountFetchJson(path, init);
   if (!response.ok) throw new Error(data.message || "素材请求失败，请重试。");
   return data;
 }

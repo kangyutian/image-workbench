@@ -1,4 +1,4 @@
-import { FormEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowDown, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
 import { useVideoDownloads } from "./VolcanoVideoDownload";
 import { listVideoReferences, type LibraryAsset } from "./lib/assetApi";
@@ -132,6 +132,34 @@ function canRetryOrResume(task: VolcanoVideoTask) {
     || (!task.submissionUncertain && !task.missingReferences && task.retryable !== false));
 }
 
+function isActiveTask(task: VolcanoVideoTask) {
+  return task.status === "queued" || task.status === "running";
+}
+
+function latestTask(current: VolcanoVideoTask, next: VolcanoVideoTask) {
+  // Creation time cannot date a later acknowledgement that omits updatedAt.
+  const change = next.updatedAt && current.updatedAt ? Date.parse(next.updatedAt) - Date.parse(current.updatedAt) : 0;
+  if (change < 0) return current;
+  if (!change && current.status !== next.status) {
+    if (current.status === "done" || current.status === "cancelled") return current;
+    if (current.status === "running" && next.status === "queued") return current;
+  }
+  return next;
+}
+
+function mergeHistory(current: VolcanoVideoTask[], incoming: VolcanoVideoTask[], written: Set<string>) {
+  const previous = new Map(current.map(task => [task.id, task]));
+  const rows = incoming.map(task => {
+    const existing = previous.get(task.id);
+    previous.delete(task.id);
+    if (!existing) return task;
+    return written.has(task.id) ? existing : latestTask(existing, task);
+  });
+  // A snapshot can predate a submission. Keep polling until we observe its outcome.
+  const missing = [...previous.values()].filter(task => written.has(task.id) || isActiveTask(task));
+  return [...missing, ...rows];
+}
+
 type WorkspaceProps = { draftScope: string; username:string; onShowCosts?:()=>void; adminUsage?: ReactNode; onManageKeys?: () => void };
 
 export function VolcanoVideoWorkspace(props: WorkspaceProps) {
@@ -159,7 +187,10 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   function showUpload(progress: UploadProgress, name: string) {
     if (active()) setUpload(progress.percent === 100 ? null : { ...progress, name });
   }
-  const [loading, setLoading] = useState(true);
+  const [capabilitiesError, setCapabilitiesError] = useState("");
+  const capabilitiesRequest = useRef(0);
+  const [history, setHistory] = useState({ loading: true, failures: 0, error: "" });
+  const historyRequest = useRef<Set<string> | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState("");
   const [checkResult, setCheckResult] = useState<{ id: string; message: string; failed?: boolean } | null>(null);
@@ -184,11 +215,11 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const firstFrameInputRef = useRef<HTMLInputElement | null>(null);
   const videoReferenceInputRef = useRef<HTMLInputElement | null>(null);
 
-  const activeTasks = useMemo(() => tasks.some((task) => task.status === "queued" || task.status === "running"), [tasks]);
-  const activeTaskCount = tasks.filter((task) => task.status === "queued" || task.status === "running").length;
+  const activeTaskCount = tasks.filter(isActiveTask).length;
+  const activeTasks = activeTaskCount > 0;
   const visibleTasks = tasks.filter(task => {
     if (historyFilter === "all") return true;
-    if (historyFilter === "active") return task.status === "queued" || task.status === "running";
+    if (historyFilter === "active") return isActiveTask(task);
     if (task.submissionUncertain && !task.reviewClosedAt) return historyFilter === "uncertain";
     return task.status === historyFilter;
   });
@@ -317,35 +348,68 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     setView("create");
   }
 
-  async function refreshTasks() {
-    const next = await loadVolcanoVideoTasks(draftScope);
-    setTasks(next);
-    setHasLoadedTasks(true);
+  function acceptTask(task: VolcanoVideoTask) {
+    historyRequest.current?.add(task.id);
+    setTasks(current => current.some(item => item.id === task.id)
+      ? current.map(item => item.id === task.id ? latestTask(item, task) : item)
+      : [task, ...current]);
   }
 
-  async function refreshCapabilities() {
+  const refreshTasks = useCallback(async () => {
+    if (historyRequest.current) return;
+    // One read at a time. Only rows written during this read supersede its snapshot.
+    const written = new Set<string>();
+    historyRequest.current = written;
+    setHistory(previous => ({ ...previous, loading: true }));
     try {
-      setCapabilities(await loadVolcanoVideoCapabilities());
+      const next = await loadVolcanoVideoTasks(draftScope);
+      if (historyRequest.current !== written) return;
+      setTasks(current => mergeHistory(current, next, written));
+      setHasLoadedTasks(true);
+      setHistory({ loading: false, failures: 0, error: "" });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法刷新火山视频配置。");
+      if (historyRequest.current !== written) return;
+      const message = cause instanceof Error ? cause.message : "暂时无法读取任务记录。";
+      setHistory(previous => ({ loading: false, failures: previous.failures + 1, error: message }));
+    } finally {
+      if (historyRequest.current === written) historyRequest.current = null;
+    }
+  }, [draftScope]);
+
+  async function refreshCapabilities() {
+    const request = ++capabilitiesRequest.current;
+    try {
+      const next = await loadVolcanoVideoCapabilities();
+      if (request !== capabilitiesRequest.current) return;
+      if (!Array.isArray(next?.models)) throw new Error("未收到有效的视频配置。");
+      setCapabilities(next);
+      setCapabilitiesError("");
+    } catch (cause) {
+      if (request === capabilitiesRequest.current) setCapabilitiesError(cause instanceof Error ? cause.message : "请稍后重试。");
     }
   }
 
   useEffect(() => {
+    // Only start reads for a mount that survives Strict Mode's effect replay.
     let live = true;
-    void Promise.all([loadVolcanoVideoCapabilities(), loadVolcanoVideoTasks(draftScope)])
-      .then(([nextCapabilities, nextTasks]) => {
-        if (!live) return;
-        setCapabilities(nextCapabilities);
-        setTasks(nextTasks);
-        setHasLoadedTasks(true);
-      })
-      .catch((cause) => {
-        if (live) setError(cause instanceof Error ? cause.message : "无法载入火山官方视频任务。");
-      })
-      .finally(() => { if (live) setLoading(false); });
-    return () => { live = false; };
-  }, [draftScope, canSeeCosts]);
+    queueMicrotask(() => {
+      if (!live) return;
+      void refreshCapabilities();
+      void refreshTasks();
+    });
+    return () => {
+      live = false;
+      capabilitiesRequest.current++;
+      historyRequest.current = null;
+    };
+  }, [refreshTasks, canSeeCosts]);
+
+  useEffect(() => {
+    if (!activeTasks || history.loading) return;
+    const delay = 5000 * 2 ** Math.min(history.failures, 3);
+    const timer = window.setTimeout(refreshTasks, delay);
+    return () => window.clearTimeout(timer);
+  }, [activeTasks, history, refreshTasks]);
 
   useEffect(() => { void listVideoTemplates().then(setTemplates).catch(() => undefined); }, []);
 
@@ -382,14 +446,6 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     } catch (cause) { setError(cause instanceof Error ? cause.message : "更新样片失败。"); }
     finally { setBusyTaskId(""); }
   }
-
-  useEffect(() => {
-    if (!activeTasks) return;
-    const timer = window.setInterval(() => {
-      void loadVolcanoVideoTasks(draftScope).then(setTasks).catch(() => undefined);
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [activeTasks,draftScope]);
 
   function validationError(draft: VideoDraft) {
     const limits = capabilities?.models.find(item => item.id === draft.model);
@@ -459,7 +515,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
         setUpload(null);
         if (storageFailed || !active()) break;
         if (!task) continue;
-        setTasks(current => [task, ...current.filter(item => item.id !== task.id)]);
+        acceptTask(task);
         const saved = await update(previous => previous.editor.id === draft.id
           ? { ...previous, editor: newVideoDraft(draft) }
           : { ...previous, drafts: previous.drafts.filter(item => item.id !== draft.id) });
@@ -549,8 +605,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     setBusyTaskId(task.id);
     setError("");
     try {
-      const updated = await cancelVolcanoVideoTask(task.id);
-      setTasks((current) => current.map((item) => item.id === updated.id ? updated : item));
+      acceptTask(await cancelVolcanoVideoTask(task.id));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "无法取消视频任务。");
     } finally {
@@ -563,7 +618,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     setCheckResult(null);
     try {
       const result = await reconcileVolcanoVideoTask(id);
-      setTasks(current => current.map(item => item.id === id ? result.task : item));
+      acceptTask(result.task);
       setCheckResult({ id, message: result.message });
     } catch (cause) {
       const message = cause instanceof VolcanoVideoRequestError ? cause.message : "暂时无法核对上游状态，请检查网络后再试。";
@@ -578,8 +633,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     setBusyTaskId(task.id);
     setError("");
     try {
-      const updated = await retryVolcanoVideoTask(task.id,draftScope);
-      setTasks((current) => [updated, ...current.filter((item) => item.id !== updated.id)]);
+      acceptTask(await retryVolcanoVideoTask(task.id, draftScope));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "无法重试视频任务。");
     } finally {
@@ -606,7 +660,11 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
         revision={tasks.filter(task=>task.status==="done" || task.status==="error").map(task=>task.id+task.updatedAt).join(",")}/>}
 
     {error && <div className="volcano-video-alert" role="alert"><AlertTriangle size={17} />{error}</div>}
-    {!loading && capabilities && !capabilities.configured && <div className="volcano-video-setup" role="status">
+    {capabilitiesError && <div className="volcano-video-alert" role="alert">
+      <AlertTriangle size={17} /><span>视频配置加载失败。{capabilitiesError}</span>
+      <button type="button" className="secondary" onClick={() => void refreshCapabilities()}>重试加载</button>
+    </div>}
+    {capabilities && !capabilities.configured && <div className="volcano-video-setup" role="status">
       <AlertTriangle size={18} /><span>{capabilities.configurationMessage || "请联系管理员配置火山视频密钥。"}</span>
     </div>}
     {storageError && <div className="volcano-video-alert" role="alert">{storageError}
@@ -751,10 +809,16 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
           }}>
             <option value="all">全部状态</option><option value="active">待完成</option><option value="done">已完成</option><option value="uncertain">提交待核对</option><option value="error">失败或待恢复</option>
           </select>
-          <button className="icon-button" type="button" title="刷新任务" aria-label="刷新任务" onClick={() => void refreshTasks().catch((cause) => setError(cause instanceof Error ? cause.message : "刷新失败。"))}><RefreshCw size={17} /></button>
+          <button className="icon-button" type="button" title="刷新任务" aria-label="刷新任务" onClick={() => {
+            if (!capabilities || capabilitiesError) void refreshCapabilities();
+            void refreshTasks();
+          }}><RefreshCw size={17} className={history.loading ? "spin" : ""} /></button>
         </div>
       </header>
-      {loading ? <div className="volcano-video-empty"><Loader2 className="spin" size={20} />正在载入任务</div> : !visibleTasks.length ? <div className="volcano-video-empty"><Video size={25} /><strong>{!hasLoadedTasks ? "任务记录暂不可用" : tasks.length ? "此状态下暂无任务" : "还没有官方视频任务"}</strong></div> : <div className="volcano-video-task-list">
+      {history.error && <div className="volcano-video-alert" role="alert">
+        <AlertTriangle size={17} /><span>任务刷新失败。{history.error} {activeTasks ? "将自动重试查询。" : "请点击刷新任务重试。"}</span>
+      </div>}
+      {history.loading && !hasLoadedTasks && !tasks.length ? <div className="volcano-video-empty"><Loader2 className="spin" size={20} />正在载入任务</div> : !visibleTasks.length ? <div className="volcano-video-empty"><Video size={25} /><strong>{!hasLoadedTasks ? "任务记录暂不可用" : tasks.length ? "此状态下暂无任务" : "还没有官方视频任务"}</strong></div> : <div className="volcano-video-task-list">
         {visibleTasks.map((task) => <article className="panel volcano-video-task" key={task.id}>
           <div className="volcano-video-task-info">
             <div className="volcano-video-task-meta"><span className={`status-pill status-${task.submissionUncertain ? "queued" : task.status}`}>{statusLabel(task)}</span><strong>{capabilities?.models.find(model => model.id === task.input.model)?.label || task.input.model}</strong><time>{formatDate(task.createdAt)}</time></div>
@@ -780,7 +844,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
               {canRetryOrResume(task) && <button className="secondary" type="button" disabled={busyTaskId === task.id || (!task.resumeAvailable && activeTasks)} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
             </div>
           </div>
-          {task.results[0]?.url ? <figure className="my-video-preview">
+          {!task.resultExpired && task.results[0]?.url ? <figure className="my-video-preview">
             {playingTask === task.id
               ? <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls controlsList="nodownload" autoPlay playsInline />
               : <button type="button" className="volcano-video-player" aria-label="播放我的成片" onClick={() => setPlayingTask(task.id)}>
@@ -791,7 +855,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
             <figcaption>我的成片 · <strong>{username}</strong>
               {downloadButton(task.id, task.results[0].url)}
             </figcaption>
-          </figure> : <div className="volcano-video-output"><Video size={25} /><span>{task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
+          </figure> : <div className="volcano-video-output"><Video size={25} /><span>{task.resultExpired ? "视频已过期" : task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
         </article>)}
       </div>}
     </section>

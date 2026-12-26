@@ -1,3 +1,5 @@
+import { AccountChangedError, accountFetch, accountFetchJson, captureAccountGuard } from "./lib/accountFetch";
+
 export type WorkbenchRole = "admin" | "user";
 export type WorkbenchModule = "image" | "video" | "cutout" | "print" | "suite" | "remix" | "official-video" | "assets";
 export type UsageModuleFilter = "all" | "official-video";
@@ -76,25 +78,40 @@ export interface UsageSummary {
 }
 
 async function request(path: string, init?: RequestInit) {
-  const response = await fetch(path, { ...init, headers: { "Content-Type": "application/json", ...(init?.headers || {}) } });
-  const body = await response.json().catch(() => ({}));
+  const { response, body } = await accountFetchJson(path, init);
   if (!response.ok) throw new Error(body?.message || "Request failed.");
   return body;
 }
 
 export async function getCurrentUser(): Promise<WorkbenchUser | null> {
-  const response = await fetch("/auth/me", {cache:"no-store"});
-  if (response.status===401) return null;
+  const check = captureAccountGuard();
+  const response = await accountFetch("/auth/me");
+  if (response.status === 401 || response.status === 412) return null;
   if (!response.ok) throw new Error("暂时无法核对登录状态。");
-  return (await response.json()).user;
+  const { user } = await response.json();
+  check();
+  return user;
 }
 
 export async function signIn(username: string, password: string): Promise<WorkbenchUser> {
-  return (await request("/auth/login", { method: "POST", body: JSON.stringify({ username, password }) })).user;
+  const response = await fetch("/auth/login", {
+    method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body?.message || "Unable to sign in.");
+  return body.user;
 }
 
 export async function signOut() {
-  await request("/auth/logout", { method: "POST" });
+  try {
+    await request("/auth/logout", { method: "POST" });
+    return true;
+  } catch (cause) {
+    // The login may already have been replaced or cleared by a 401/412.
+    if (cause instanceof AccountChangedError) return false;
+    throw cause;
+  }
 }
 
 export async function listUsers(): Promise<WorkbenchUser[]> {

@@ -55,7 +55,7 @@ export function syncRemixTaskResult({ projectStore, task }) {
       videoResultUrl: resultUrl,
       videoError: success && resultUrl ? "" : String(task.error || "生成失败。"),
     };
-  return projectStore.patchShot(task.remixProjectId, task.remixShotId, changes);
+  return projectStore.patchShot(task.remixProjectId, task.remixShotId, changes, {prefix, taskId:task.id});
 }
 
 export function remixTaskMetadata(projectId, shotId, stage) {

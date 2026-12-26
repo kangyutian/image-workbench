@@ -1,4 +1,5 @@
 import type { UploadedImage } from "../types";
+import { accountFetchJson } from "./accountFetch";
 
 export type CutoutBackgroundMode = "transparent" | "white";
 export interface CutoutTask {
@@ -11,8 +12,7 @@ export interface CutoutTask {
 }
 
 async function request(path: string, init?: RequestInit) {
-  const response = await fetch(path, init);
-  const body = await response.json().catch(() => ({}));
+  const { response, body } = await accountFetchJson(path, init);
   if (!response.ok) throw new Error(body?.message ?? `API request failed with ${response.status}`);
   return body;
 }

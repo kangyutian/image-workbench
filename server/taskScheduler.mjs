@@ -8,6 +8,9 @@ export function recoveryAction(task) {
       task.resumeAvailable && !task.submissionUncertain && !task.downloadRecoveryAttempted &&
       Date.now() - Date.parse(task.createdAt) < 24 * 3600_000) return "resume-download";
   if (task?.status === "queued") return "enqueue";
+  // Pass the original running state to the worker so an interrupted POST cannot
+  // be mistaken for a fresh job, even for tasks created before slot tracking.
+  if (task?.status === "running" && ["image","video"].includes(task.kind)) return "enqueue";
   if (task?.status === "running") return hasPredictionIds(task) ? "enqueue" : "requeue";
   if (task?.status === "cancel_requested") return hasPredictionIds(task) ? "enqueue" : "cancel";
   return "ignore";

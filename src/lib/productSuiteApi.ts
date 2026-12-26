@@ -1,8 +1,8 @@
 import type { CreateProductSuiteInput, ProductSuite, ProductSuiteMedia, ProductSuitePromptPreviewInput, ProductSuitePromptSet, ProductSuiteSlot } from "../productSuiteTypes";
+import { accountFetchJson } from "./accountFetch";
 
 async function request(path: string, init?: RequestInit) {
-  const response = await fetch(path, init);
-  const body = await response.json().catch(() => ({}));
+  const { response, body } = await accountFetchJson(path, init);
   if (!response.ok) throw new Error(body?.message || `API request failed with ${response.status}`);
   return body;
 }

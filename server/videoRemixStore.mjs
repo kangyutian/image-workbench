@@ -71,11 +71,12 @@ export class VideoRemixStore {
     return clone(this.projects[index]);
   }
 
-  patchShot(id, shotId, changes) {
+  patchShot(id, shotId, changes, expected) {
     const project = this.projects.find((item) => item.id === id);
     if (!project) return null;
     const index = (project.shots || []).findIndex((shot) => shot.id === shotId);
     if (index === -1) return null;
+    if (expected && project.shots[index][expected.prefix + "TaskId"] !== expected.taskId) return null;
     project.shots[index] = { ...project.shots[index], ...clone(changes), updatedAt: new Date().toISOString() };
     project.status = recomputeVideoRemixStatus(project.shots);
     project.updatedAt = new Date().toISOString();

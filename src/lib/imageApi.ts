@@ -1,4 +1,5 @@
 import type { GeneratedImage, GenerateRequest, NanoModelId, ProviderId, Quality, Resolution, UploadedImage } from "../types";
+import { accountFetchJson, captureAccountGuard } from "./accountFetch";
 
 export interface NanoModelInfo {
   id: NanoModelId;
@@ -252,6 +253,10 @@ export function formatUsd(value: number) {
 }
 
 interface WorkbenchImageTask {
+  retryable?: boolean;
+  resumeAvailable?: boolean;
+  submissionUncertain?: boolean;
+  retryCount?: number;
   id: string;
   kind: "image";
   status: "queued" | "running" | "done" | "error" | "cancel_requested" | "cancelled";
@@ -268,16 +273,12 @@ interface StagedImage {
 }
 
 async function requestJson(path: string, init?: RequestInit) {
-  let response: Response;
-  try {
-    response = await fetch(path, init);
-  } catch (error) {
+  const { response, body } = await accountFetchJson(path, init).catch((error) => {
     if (error instanceof TypeError && error.message.toLowerCase() === "fetch failed") {
       throw new Error("服务器连接暂时中断，请检查网络后重试。" );
     }
     throw error;
-  }
-  const body = await response.json().catch(() => ({}));
+  });
   if (!response.ok) {
     if (response.status === 413) throw new Error("上传图片太大，请压缩图片或减少参考图数量后再试。");
     throw new Error(body?.message ?? body?.error ?? `API request failed with ${response.status} ${response.statusText}`);
@@ -305,39 +306,63 @@ async function stageImageMedia(media: UploadedImage, module: "image" | "print"):
   return body.media as StagedImage;
 }
 
-async function waitForImageTask(id: string): Promise<GeneratedImage[]> {
+export type ImageRecovery = { id:string; mode:"retry" | "read" | "resume" | "review"; count?:number };
+type ImageOutcome = { images:GeneratedImage[]; error:string; recovery?:ImageRecovery };
+
+async function waitForImageTask(id: string, previous:GeneratedImage[] = []): Promise<ImageOutcome> {
+  const check = captureAccountGuard();
+  const images = new Map(previous.map(image => [image.url, image]));
   for (let attempt = 0; attempt < 450; attempt += 1) {
-    const body = await requestJson("/workbench/tasks/" + encodeURIComponent(id));
-    const task = body.task as WorkbenchImageTask | undefined;
-    if (!task) throw new Error("图片任务不存在或已无权访问。");
-    if (task.status === "done") {
-      const images = task.results
-        .map((result) => result?.url)
-        .filter((url): url is string => typeof url === "string" && url.length > 0)
-        .map((url) => ({ id: createId(), url, source: "url" as const }));
-      if (images.length > 0) return images;
-      throw new Error("WaveSpeedAI 任务完成，但没有返回图片结果。");
+    check();
+    let task: WorkbenchImageTask | undefined;
+    try {
+      task = (await requestJson("/workbench/tasks/" + encodeURIComponent(id))).task;
+    } catch {
+      check();
+      break;
     }
-    if (task.status === "error" || task.status === "cancelled") throw new Error(task.error || "图片任务生成失败。");
-    await new Promise((resolve) => window.setTimeout(resolve, 2000));
+    if (!task) break;
+    for (const {url} of task.results || []) {
+      if (url && !images.has(url)) images.set(url, { id:createId(), url, source:"url" });
+    }
+    if (task.status === "done" && task.results.length) return {images:[...images.values()], error:""};
+    if (["done","cancelled","error"].includes(task.status)) {
+      const mode = task.resumeAvailable ? "resume" : task.submissionUncertain || !task.retryable ? "review" : "retry";
+      return {images:[...images.values()], error:task.error || "请核对原任务记录。", recovery:{id, mode, count:task.retryCount}};
+    }
+    await new Promise(resolve => window.setTimeout(resolve, 2000));
   }
-  throw new Error("图片任务等待超时，请稍后刷新任务列表查看结果。");
+  return {images:[...images.values()], error:"查询中断，请继续查询原任务，避免重复提交。", recovery:{id,mode:"read"}};
 }
 
-export async function generateImage(request: GenerateRequest): Promise<GeneratedImage[]> {
+export async function recoverImages(recovery:ImageRecovery, images:GeneratedImage[]) {
+  if (recovery.mode === "review") throw new Error("提交状态未确认，请先核对。");
+  if (recovery.mode === "read") return waitForImageTask(recovery.id, images);
+  const {task} = await requestJson("/workbench/tasks/" + encodeURIComponent(recovery.id) + "/retry", {method:"POST"});
+  if (!task?.id) throw new Error("未取得恢复回执，请核对原任务。");
+  return waitForImageTask(task.id, images);
+}
+
+export async function generateImage(request: GenerateRequest): Promise<ImageOutcome> {
+  const check = captureAccountGuard();
   const normalized = { ...request, count: Math.max(1, Math.min(8, request.count)) };
   const stagingModule = normalized.preset === "print-extraction" ? "print" : "image";
   const images: StagedImage[] = [];
-  for (const image of normalized.images) images.push(await stageImageMedia(image, stagingModule));
+  for (const image of normalized.images) {
+    check();
+    images.push(await stageImageMedia(image, stagingModule));
+  }
+  check();
   const task = await createImageTask(normalized, images);
   return waitForImageTask(task.id);
 }
 
 async function pollPrediction(id: string, request: GenerateRequest): Promise<GeneratedImage[]> {
   const query = new URLSearchParams({ provider: request.provider, nanoModel: request.nanoModel });
+  const check = captureAccountGuard();
   for (let attempt = 0; attempt < 420; attempt += 1) {
-    const response = await fetch(`/wavespeed/predictions/${encodeURIComponent(id)}/result?${query.toString()}`);
-    const body = await response.json().catch(() => ({}));
+    check();
+    const { response, body } = await accountFetchJson(`/wavespeed/predictions/${encodeURIComponent(id)}/result?${query.toString()}`);
     if (!response.ok) throw new Error(body?.message ?? `Unable to check image task (${response.status}).`);
     const status = String(body?.data?.status || "").toLowerCase();
     const error = body?.data?.error || body?.error;
@@ -363,13 +388,12 @@ function outputUrls(body: any): string[] {
 }
 
 export async function importImageFromUrl(url: string): Promise<UploadedImage> {
-  const response = await fetch("/wavespeed/import-image", {
+  const { response, body } = await accountFetchJson("/wavespeed/import-image", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ url }),
   });
 
-  const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 413) {
       throw new Error("图片太大，请压缩图片或换成本地上传。");

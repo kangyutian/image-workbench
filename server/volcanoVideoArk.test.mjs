@@ -43,3 +43,42 @@ test("Ark client submits, polls, and cancels tasks with Bearer API-key auth", as
   assert.ok(calls.every(({ options }) => options.headers.Authorization === "Bearer ark-test-key"));
   assert.deepEqual(JSON.parse(calls[0].options.body), { model: "doubao-seedance-2-5-260628" });
 });
+
+test("task GET rejects malformed HTTP 200 responses without exposing their bodies", async () => {
+  const replies = [
+    new Response("<html>private gateway page</html>"),
+    Response.json(null), Response.json([]), Response.json({}), Response.json({ status: ["running"] }),
+    Response.json({ status: " " }), Response.json({ status: "unexpected" }),
+    Response.json({ status: "running", task_id: "another" }),
+    Response.json({ status: "running", id: ["remote"] }),
+    Response.json({ status: "completed", content: { video_url: 42 } }),
+    Response.json({ status: "succeeded", content: { video_url: "   " } }),
+    Response.json({ status: "succeeded", content: { video_url: "not a URL" } }),
+    Response.json({ status: "succeeded", content: { video_url: "http://videos.example/result.mp4" } }),
+  ];
+  for (const reply of replies) {
+    const client = createVolcanoVideoClient({ apiKey: "test-only", fetchImpl: async () => reply });
+    await assert.rejects(client.getTask("remote"), error => /查询/.test(error.message) && !error.message.includes("private"));
+  }
+});
+
+test("malformed recent-task GET responses cannot be taken for an empty list", async () => {
+  const replies = [new Response("<html>"), Response.json({}), Response.json({ items: {} }), Response.json({ items: [] })];
+  const client = createVolcanoVideoClient({ apiKey: "test-only", fetchImpl: async () => replies.shift() });
+  for (let i = 0; i < 3; i++) await assert.rejects(client.recentTasks(), /查询/);
+  assert.deepEqual(await client.recentTasks(), { items: [] });
+});
+
+test("a non-JSON error retains the provider HTTP status and a broken POST is never repeated", async () => {
+  const calls = [];
+  const client = createVolcanoVideoClient({
+    apiKey: "test-only",
+    fetchImpl: async (_, { method }) => {
+      calls.push(method);
+      return new Response("<html>", { status: method === "GET" ? 403 : 200 });
+    },
+  });
+  await assert.rejects(client.getTask("remote"), { statusCode: 403 });
+  assert.deepEqual(await client.createTask({}), {});
+  assert.deepEqual(calls, ["GET", "POST"]);
+});

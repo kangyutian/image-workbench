@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { accountFetch, captureAccountGuard } from "./lib/accountFetch";
 import {
   ArrowDown,
   ArrowUp,
@@ -32,6 +33,8 @@ import {
   estimateCost,
   formatUsd,
   generateImage,
+  recoverImages,
+  type ImageRecovery,
   imageModelsForProvider,
   importImageFromUrl,
   nanoModelInfo,
@@ -204,6 +207,7 @@ interface ImageTask {
   status: TaskStatus;
   results: GeneratedImage[];
   error: string;
+  recovery?: ImageRecovery;
   preset?: TaskPreset;
 }
 
@@ -417,6 +421,9 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
   const [cutoutError, setCutoutError] = useState("");
   const [isCreatingCutout, setIsCreatingCutout] = useState(false);
   const [videoTasks, setVideoTasks] = useState<VideoTask[]>([]);
+  const [videoAction, setVideoAction] = useState("");
+  const videoRevision = useRef(0);
+  const imageInFlight = useRef(new Set<string>());
   const [videoDrafts, setVideoDrafts] = useState<VideoDraft[]>([createVideoDraft()]);
   const [videoModel, setVideoModel] = useState<VideoModelId>("seedance-2-mini-image-to-video");
   const [videoPrompt, setVideoPrompt] = useState("");
@@ -522,8 +529,9 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
             });
           });
         } else if (creationKind === "video") {
+          const revision = videoRevision.current;
           const next = await loadVideoTasks();
-          if (mounted) setVideoTasks(next);
+          if (mounted && revision === videoRevision.current) setVideoTasks(next);
         } else {
           const next = await loadCutoutTasks();
           if (mounted) setCutoutTasks(next);
@@ -557,7 +565,19 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
     return () => { mounted = false; };
   }, [creationKind]);
 
+  async function runVideoAction(id:string, action:"retry"|"cancel") {
+    if (videoAction) return;
+    setVideoAction(id);
+    try {
+      const request = action === "retry" ? retryVideoTask : cancelVideoTask;
+      updateVideoTask(await request(id));
+    } catch (cause) {
+      setVideoError(cause instanceof Error ? cause.message : "任务更新失败，请刷新后核对。");
+    } finally { setVideoAction(""); }
+  }
+
   function updateVideoTask(next: VideoTask) {
+    videoRevision.current++;
     setVideoTasks((current) => [next, ...current.filter((task) => task.id !== next.id)]);
   }
 
@@ -687,7 +707,27 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
     }
   }
 
+  async function downloadSuite(id:string) {
+    const check = captureAccountGuard();
+    try {
+      const response = await accountFetch(productSuiteZipUrl(id));
+      if (!response.ok || !response.headers.get("content-type")?.includes("application/zip")) {
+        throw new Error("套图下载失败，请刷新后重试。");
+      }
+      const blob = await response.blob();
+      check();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "product-suite-" + id + ".zip";
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    } catch (cause) {
+      setSuiteError(cause instanceof Error ? cause.message : "下载失败。");
+    }
+  }
+
   async function submitProductSuite() {
+    const check = captureAccountGuard();
     if (!suiteImages.length) { setSuiteError("请先上传商品图片。"); return; }
     if (suiteBackgroundMode === "custom" && !suiteBackground) { setSuiteError("请选择一张自定义背景图片。"); return; }
     setSuiteSubmitting(true);
@@ -696,6 +736,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
       const prompts = suitePromptDraftSetId === suitePromptSetId && suitePromptDraftDirty
         ? suitePromptDrafts
         : (await previewProductSuitePrompts(suitePromptSetId, suitePromptPreviewInput())).prompts;
+      check();
       const suite = await createProductSuite({
         images: suiteImages,
         ...(suiteBackgroundMode === "custom" && suiteBackground ? { backgroundImages: [suiteBackground] } : {}),
@@ -738,7 +779,9 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
     setSuiteRecoveringId(suiteId);
     setSuiteError("");
     try {
+      const check = captureAccountGuard();
       const background = await readSuiteFile(file);
+      check();
       const next = await recoverProductSuiteBackgroundApi(suiteId, background);
       setProductSuites((current) => [next, ...current.filter((item) => item.id !== next.id)]);
     } catch (error) {
@@ -795,6 +838,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
   }
 
   async function submitVideoDraft(draft: VideoDraft) {
+    const check = captureAccountGuard();
     if (!draft.startImage) { updateVideoDraft(draft.id, { error: "请先上传首帧图片。" }); return; }
     if (videoNeedsPrompt(draft.modelId) && !draft.prompt.trim()) { updateVideoDraft(draft.id, { error: "请先输入运动提示词。" }); return; }
     if (draft.endImage && !supportsVideoEndFrame(draft.modelId)) { updateVideoDraft(draft.id, { error: "当前模型不支持尾帧图片。" }); return; }
@@ -805,7 +849,9 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
         uploadVideoMedia(draft.startImage, "image", draft.modelId),
         draft.endImage ? uploadVideoMedia(draft.endImage, "image", draft.modelId) : Promise.resolve(""),
       ]);
+      check();
       const motionUrl = draft.motionVideo ? await uploadVideoMedia(draft.motionVideo, "video", draft.modelId) : undefined;
+      check();
       const referenceImages = orderedVideoReferences(startUrl, endUrl, draft.modelId).map((item, index) => ({ ...item, fileName: index === 0 ? draft.startImage?.fileName : draft.endImage?.fileName }));
       const task = await createVideoTask({ modelId: draft.modelId, prompt: draft.prompt, referenceImages, ...(motionUrl ? { motionVideo: { url: motionUrl, fileName: draft.motionVideo?.fileName }, characterOrientation: "image", keepOriginalSound: true } : {}), duration: 5, ...(draft.modelId.startsWith("seedance-") ? { aspectRatio: "9:16", resolution: draft.modelId === "seedance-2-mini-image-to-video" ? "720p" : "480p", generateAudio: true } : {}) });
       updateVideoTask(task);
@@ -848,6 +894,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
   }
 
   async function submitVideoTask() {
+    const check = captureAccountGuard();
     if (!videoStartImage) { setVideoError("请先上传参考图。"); return; }
     if (videoNeedsPrompt(videoModel) && !videoPrompt.trim()) { setVideoError("请先输入运动提示词。"); return; }
     if (isMotionControlVideo(videoModel) && !motionVideo) { setVideoError("请上传动作参考视频。"); return; }
@@ -857,7 +904,9 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
         uploadVideoMedia(videoStartImage, "image", videoModel),
         videoEndImage ? uploadVideoMedia(videoEndImage, "image", videoModel) : Promise.resolve(""),
       ]);
+      check();
       const motionUrl = motionVideo ? await uploadVideoMedia(motionVideo, "video", videoModel) : undefined;
+      check();
       const isMotion = isMotionControlVideo(videoModel);
       const referenceImages = orderedVideoReferences(startUrl, endUrl, videoModel).map((item, index) => ({
         ...item,
@@ -935,7 +984,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
 
     setTasks((current) =>
       current.map((task) =>
-        task.status === "running"
+        task.status === "running" || task.recovery
           ? task
           : {
               ...task,
@@ -957,7 +1006,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
   }
 
   function applyGlobalSettingsToTasks() {
-    setTasks((current) => current.map((task) => task.status === "running" ? task : {
+    setTasks((current) => current.map((task) => task.status === "running" || task.recovery ? task : {
       ...task,
       provider,
       nanoModel,
@@ -974,7 +1023,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
 
   function changeBatchAspectRatio(nextAspectRatio: string) {
     setAspectRatio(nextAspectRatio);
-    setTasks((current) => current.map((task) => task.status === "running" ? task : {
+    setTasks((current) => current.map((task) => task.status === "running" || task.recovery ? task : {
       ...task,
       aspectRatio: normalizeAspect(task.provider, task.nanoModel, nextAspectRatio),
       status: "idle",
@@ -1006,7 +1055,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
   function clearCompletedResults() {
     setTasks((current) =>
       current.map((task) =>
-        task.status === "done" || task.status === "error"
+        !task.recovery && (task.status === "done" || task.status === "error")
           ? { ...task, results: [], error: "", status: "idle" }
           : task,
       ),
@@ -1112,7 +1161,18 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
 
   async function runTask(taskId: string) {
     const task = tasks.find((item) => item.id === taskId);
-    if (!task) return;
+    if (!task || task.status === "running" || imageInFlight.current.has(taskId)) return;
+    if (task.recovery) {
+      imageInFlight.current.add(taskId);
+      updateTask(taskId, {status:"running", error:""});
+      try {
+        const result = await recoverImages(task.recovery, task.results);
+        updateTask(taskId, {status:result.error ? "error" : "done", results:result.images, error:result.error, recovery:result.recovery});
+      } catch (cause) {
+        updateTask(taskId, {status:"error", error:cause instanceof Error ? cause.message : "请核对原任务。"});
+      } finally { imageInFlight.current.delete(taskId); }
+      return;
+    }
     if (!task.prompt.trim()) {
       updateTask(taskId, { error: "请先输入提示词。", status: "error" });
       return;
@@ -1138,6 +1198,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
       return;
     }
 
+    imageInFlight.current.add(taskId);
     updateTask(taskId, { status: "running", error: "", results: [] });
     try {
       const generated = await generateImage({
@@ -1152,21 +1213,23 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
         quality: task.quality,
       });
 
-      updateTask(taskId, { status: "done", results: generated, error: "" });
+      updateTask(taskId, {status:generated.error ? "error" : "done", results:generated.images, error:generated.error, recovery:generated.recovery});
     } catch (cause) {
       updateTask(taskId, {
         status: "error",
         error: cause instanceof Error ? cause.message : "生成失败，请检查服务器或 WaveSpeedAI 配置。",
       });
-    }
+    } finally { imageInFlight.current.delete(taskId); }
   }
 
   async function runAllTasks() {
-    const pending = tasks.filter((task) => task.status !== "running");
+    const check = captureAccountGuard();
+    const pending = tasks.filter(task => !task.recovery && task.status !== "running" && task.status !== "done");
     let cursor = 0;
 
     async function worker() {
       while (cursor < pending.length) {
+        try { check(); } catch { return; }
         const task = pending[cursor];
         cursor += 1;
         await runTask(task.id);
@@ -1400,7 +1463,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
     return <section className="product-suite-queue">
       <div className="mode-banner"><div><p className="eyebrow">Suite Queue</p><h2>商品套图任务</h2></div><span>固定 4 张，统一背景和模型；每张文案可独立编辑。</span></div>
       {productSuites.length === 0 ? <div className="panel empty-state task-empty-state"><ImagePlus size={30} /><strong>还没有商品套图任务</strong><span>上传商品图并开始生成后，结果会显示在这里。</span></div> : <div className="product-suite-list">{productSuites.map((suite) => <article className="panel product-suite-task-card" key={suite.id}>
-        <div className="suite-task-heading"><div><p className="eyebrow">Product Detail Suite</p><h3>{suite.input.productName || "未命名商品"}</h3><span className={`status-pill status-${suite.status === "done" ? "done" : suite.status === "error" ? "error" : suite.status === "partial" ? "error" : "running"}`}>{suite.status === "queued" ? "排队中" : suite.status === "running" ? "生成中" : suite.status === "partial" ? "部分完成" : suite.status === "done" ? "已完成" : "失败"}</span></div><div className="suite-task-heading-actions">{suite.recovery?.canRecoverBackground && <><input ref={(element) => { suiteRecoveryInputRefs.current[suite.id] = element; }} type="file" accept="image/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void recoverProductSuiteBackground(suite.id, file); event.currentTarget.value = ""; }} /><button className="secondary" type="button" disabled={suiteRecoveringId === suite.id} onClick={() => suiteRecoveryInputRefs.current[suite.id]?.click()}>{suiteRecoveringId === suite.id ? <Loader2 className="spin" size={16} /> : <UploadCloud size={16} />}补传背景并继续</button></>}{suite.items.some((item) => item.resultUrl) && <a className="secondary" href={productSuiteZipUrl(suite.id)}><Download size={16} />下载整套 ZIP</a>}</div></div>
+        <div className="suite-task-heading"><div><p className="eyebrow">Product Detail Suite</p><h3>{suite.input.productName || "未命名商品"}</h3><span className={`status-pill status-${suite.status === "done" ? "done" : suite.status === "error" ? "error" : suite.status === "partial" ? "error" : "running"}`}>{suite.status === "queued" ? "排队中" : suite.status === "running" ? "生成中" : suite.status === "partial" ? "部分完成" : suite.status === "done" ? "已完成" : "失败"}</span></div><div className="suite-task-heading-actions">{suite.recovery?.canRecoverBackground && <><input ref={(element) => { suiteRecoveryInputRefs.current[suite.id] = element; }} type="file" accept="image/*" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void recoverProductSuiteBackground(suite.id, file); event.currentTarget.value = ""; }} /><button className="secondary" type="button" disabled={suiteRecoveringId === suite.id} onClick={() => suiteRecoveryInputRefs.current[suite.id]?.click()}>{suiteRecoveringId === suite.id ? <Loader2 className="spin" size={16} /> : <UploadCloud size={16} />}补传背景并继续</button></>}{suite.items.some((item) => item.resultUrl) && <button type="button" className="secondary" onClick={() => void downloadSuite(suite.id)}><Download size={16} />下载整套 ZIP</button>}</div></div>
         <div className="product-suite-item-grid">{productSuiteSlots.map((definition) => { const item = suite.items.find((candidate) => candidate.slot === definition.slot); if (!item) return null; const key = suite.id + "/" + item.slot;
           return <article className="product-suite-item-card" key={item.slot}><div className="suite-item-heading"><div><p className="eyebrow">{definition.eyebrow}</p><h4>{definition.label}</h4></div><span className={`status-pill status-${item.status === "done" ? "done" : item.status === "error" ? "error" : "running"}`}>{item.status === "queued" ? "排队中" : item.status === "running" ? "生成中" : item.status === "done" ? "已完成" : "失败"}</span></div><textarea aria-label={definition.label + "提示词"} value={suiteEdits[key] ?? item.prompt} maxLength={16000}
             onChange={event => editSuitePrompt(suite.id, item.slot, event.target.value)}
@@ -1464,7 +1527,7 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
               <Plus size={16} />
               添加任务
             </button>
-            <button className="secondary" type="button" onClick={() => void runAllTasks()} disabled={isAnyRunning || tasks.length === 0}>
+            <button className="secondary" type="button" onClick={() => void runAllTasks()} disabled={isAnyRunning || !tasks.some(task => !task.recovery && task.status !== "done")}>
               {isAnyRunning ? <Loader2 className="spin" size={18} /> : <Wand2 size={18} />}
               全部开始
             </button>
@@ -1851,11 +1914,18 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
 
                     {task.error && <div className="error-box">{task.error}</div>}
 
+                    {task.recovery && <small>原任务 {task.recovery.id} · 恢复时沿用原参数，保留已有结果。</small>}
                     <div className="task-actions">
-                      <button className="primary" type="button" onClick={() => void runTask(task.id)} disabled={task.status === "running"}>
+                      {task.recovery?.mode !== "review" && <button className="primary" type="button" onClick={() => void runTask(task.id)} disabled={task.status === "running"}>
                         {task.status === "running" ? <Loader2 className="spin" size={18} /> : <Wand2 size={18} />}
-                        {task.status === "running" ? "生成中..." : "开始生成"}
-                      </button>
+                        {task.status === "running" ? "处理中..." : task.recovery?.mode === "retry" ? "补生成未完成项（计费）" :
+                          task.recovery ? "恢复查询" : task.status === "done" ? "重新生成" : "开始生成"}
+                      </button>}
+                      {task.recovery && task.status !== "running" && <button type="button" className="secondary" onClick={() => {
+                        if (window.confirm("将解除原任务关联。再次生成会创建新的付费任务，请先核对原任务。")) {
+                          updateTask(task.id, {recovery:undefined, status:"idle", error:""});
+                        }
+                      }}>转为新草稿</button>}
                     </div>
                   </section>
 
@@ -1916,7 +1986,11 @@ function App({ user, volcanoUsage, onManageKeys, onGuide, onShowCosts }: { user:
       </section>}
       {creationKind === "video" && <section className="video-queue-section">
         <div className="mode-banner"><div><p className="eyebrow">Concurrent queue</p><h2>视频任务队列</h2></div><div className="task-filter" role="tablist" aria-label="任务类型筛选"><button className={taskFilter === "all" ? "active" : ""} onClick={() => setTaskFilter("all")} type="button">全部任务</button><button className={taskFilter === "image" ? "active" : ""} onClick={() => setTaskFilter("image")} type="button">图片任务</button><button className={taskFilter === "video" ? "active" : ""} onClick={() => setTaskFilter("video")} type="button">视频任务</button></div></div>
-        {taskFilter !== "image" && (videoTasks.length === 0 ? <div className="panel empty-state task-empty-state"><Video size={30} /><strong>还没有视频任务</strong><span>创建后会在这里显示进度、预览和下载。</span></div> : <div className="video-task-list">{videoTasks.map((task) => <article className="panel video-task-card" key={task.id}><div><p className="eyebrow">Video task</p><h3>{videoModelLabels[task.input.modelId]}</h3><span className={`status-pill status-${task.status === "done" ? "done" : task.status === "error" || task.status === "cancelled" ? "error" : "running"}`}>{task.status === "queued" ? "排队中" : task.status === "running" ? "生成中" : task.status === "done" ? "已完成" : task.status === "cancelled" ? "已取消" : task.status === "cancel_requested" ? "取消处理中" : "失败"}</span><p className="muted">{task.input.prompt || "未填写动作提示词"}</p>{task.error && <div className="error-box">{task.error}</div>}<div className="task-actions">{task.status === "error" && <button className="secondary" type="button" onClick={() => void retryVideoTask(task.id).then(updateVideoTask).catch((error) => setVideoError(error.message))}><RefreshCcw size={16} />重试</button>}{(task.status === "queued" || task.status === "running") && <button className="ghost danger-ghost" type="button" onClick={() => void cancelVideoTask(task.id).then(updateVideoTask).catch((error) => setVideoError(error.message))}>取消</button>}</div></div><div className="video-output">{task.results[0]?.url ? <><video controls preload="none" src={task.results[0].url} /><a className="secondary" href={task.results[0].url} target="_blank" rel="noreferrer"><Download size={16} />下载视频</a></> : <div className="empty-state task-output-empty">{task.status === "running" || task.status === "queued" ? <Loader2 className="spin" size={28} /> : <Video size={28} />}<strong>{task.status === "queued" ? "等待共享执行槽位" : task.status === "running" ? "正在生成视频" : "结果会显示在这里"}</strong></div>}</div></article>)}</div>)}
+        {taskFilter !== "image" && (videoTasks.length === 0 ? <div className="panel empty-state task-empty-state"><Video size={30} /><strong>还没有视频任务</strong><span>创建后会在这里显示进度、预览和下载。</span></div> : <div className="video-task-list">{videoTasks.map((task) => <article className="panel video-task-card" key={task.id}><div><p className="eyebrow">Video task</p><h3>{videoModelLabels[task.input.modelId]}</h3><span className={`status-pill status-${task.status === "done" ? "done" : task.status === "error" || task.status === "cancelled" ? "error" : "running"}`}>{task.status === "queued" ? "排队中" : task.status === "running" ? "生成中" : task.status === "done" ? "已完成" : task.status === "cancelled" ? "已取消" : task.status === "cancel_requested" ? "取消处理中" : "失败"}</span><p className="muted">{task.input.prompt || "未填写动作提示词"}</p>{task.error && <div className="error-box">{task.error}</div>}<div className="task-actions">{task.status === "error" && !videoTasks.some(child => child.retryOf === task.id) &&
+            (task.resumeAvailable || (task.retryable !== false && !task.submissionUncertain)) &&
+            <button className="secondary" type="button" disabled={videoAction !== ""} onClick={() => void runVideoAction(task.id,"retry")}>
+              <RefreshCcw size={16} />{task.resumeAvailable ? "恢复查询" : "重试"}
+            </button>}{(task.status === "queued" || task.status === "running") && <button className="ghost danger-ghost" type="button" disabled={videoAction !== ""} onClick={() => void runVideoAction(task.id,"cancel")}>取消</button>}</div></div><div className="video-output">{task.results[0]?.url ? <><video controls preload="none" src={task.results[0].url} /><a className="secondary" href={task.results[0].url} target="_blank" rel="noreferrer"><Download size={16} />下载视频</a></> : <div className="empty-state task-output-empty">{task.status === "running" || task.status === "queued" ? <Loader2 className="spin" size={28} /> : <Video size={28} />}<strong>{task.status === "queued" ? "等待共享执行槽位" : task.status === "running" ? "正在生成视频" : "结果会显示在这里"}</strong></div>}</div></article>)}</div>)}
       </section>}
       {creationKind === "cutout" && <section className="video-queue-section cutout-queue-section">
         <div className="mode-banner"><div><p className="eyebrow">Cutout queue</p><h2>抠图任务队列</h2></div><span>每张产品图独立处理，可与图片和视频任务同时运行。</span></div>

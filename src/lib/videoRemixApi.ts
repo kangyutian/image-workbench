@@ -1,9 +1,9 @@
 import { prepareProductSuiteImage } from "./productSuiteImageCompression";
+import { accountFetchJson, captureAccountGuard } from "./accountFetch";
 import type { CreateVideoRemixInput, VideoRemixProject, VideoRemixShot } from "../videoRemixTypes";
 
 async function request(path: string, init?: RequestInit) {
-  const response = await fetch(path, init);
-  const body = await response.json().catch(() => ({}));
+  const { response, body } = await accountFetchJson(path, init);
   if (!response.ok) throw new Error(body?.message || `请求失败（${response.status}）。`);
   return body;
 }
@@ -33,7 +33,9 @@ export async function analyzeVideoRemix(id: string) {
 }
 
 export async function uploadVideoRemixProductImage(id: string, file: File) {
+  const check = captureAccountGuard();
   const media = await prepareProductSuiteImage(file);
+  check();
   const { project } = await request(`/workbench/video-remixes/${encodeURIComponent(id)}/product-images`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ media }) });
   if (project?.id !== id || !Array.isArray(project.productImages)) throw new Error("无法确认产品图上传结果，请刷新项目。");
   return project.productImages as VideoRemixProject["productImages"];

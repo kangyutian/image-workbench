@@ -218,12 +218,48 @@ export function volcanoVideoPayloadFor(input = {}, safetyIdentifier = "", firstF
   return payload;
 }
 
+const taskStatuses = new Map([
+  ["queued", "queued"], ["running", "running"], ["succeeded", "done"], ["completed", "done"],
+  ["failed", "error"], ["expired", "error"], ["cancelled", "cancelled"],
+]);
+
 export function volcanoVideoStatus(status) {
-  if (status === "queued") return "queued";
-  if (status === "succeeded" || status === "completed") return "done";
-  if (status === "failed" || status === "expired") return "error";
-  if (status === "cancelled") return "cancelled";
-  return "running";
+  return taskStatuses.get(status) || "running";
+}
+
+export function volcanoVideoUrlFrom(value) {
+  if (!value || typeof value !== "object") return "";
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = volcanoVideoUrlFrom(item);
+      if (found) return found;
+    }
+    return "";
+  }
+  for (const key of ["video_url", "videoUrl", "output_url", "url"]) {
+    if (typeof value[key] === "string" && value[key].trim()) return value[key].trim();
+  }
+  for (const key of ["content", "output", "data", "video", "result"]) {
+    const found = volcanoVideoUrlFrom(value[key]);
+    if (found) return found;
+  }
+  return "";
+}
+
+const invalidQuery = () => new Error("上游视频任务查询响应无效。");
+
+// Creation receipts may contain just an ID. A status GET must identify a known
+// state for the requested task before it can replace the last good receipt.
+export function validateVolcanoVideoQuery(data, id) {
+  const status = typeof data?.status === "string" && taskStatuses.get(data.status.toLowerCase());
+  if (!status || Array.isArray(data)) throw invalidQuery();
+  for (const value of [data.id, data.task_id]) {
+    if (value === undefined) continue;
+    if (typeof value !== "string" && !Number.isSafeInteger(value)) throw invalidQuery();
+    if (String(value) !== String(id)) throw invalidQuery();
+  }
+  if (status === "done" && !volcanoVideoUrlFrom(data)) throw invalidQuery();
+  return data;
 }
 
 export function createVolcanoVideoClient({
@@ -286,9 +322,21 @@ export function createVolcanoVideoClient({
   }
 
   return Object.freeze({
-    recentTasks: () => request("?page_size=100", { deadlineMs: Math.min(timeoutMs, 15_000) }),
+    recentTasks: async () => {
+      const data = await request("?page_size=100", { deadlineMs: Math.min(timeoutMs, 15_000) });
+      if (!Array.isArray(data?.items)) throw invalidQuery();
+      return data;
+    },
     createTask: (body) => request("", { method: "POST", body }),
-    getTask: (id) => request(`/${encodeURIComponent(String(id))}`),
+    getTask: async (id) => {
+      const data = validateVolcanoVideoQuery(await request(`/${encodeURIComponent(String(id))}`), id);
+      if (volcanoVideoStatus(data.status.toLowerCase()) === "done") {
+        let url;
+        try { url = new URL(volcanoVideoUrlFrom(data)); } catch { throw invalidQuery(); }
+        if (url.protocol !== "https:" || url.username || url.password) throw invalidQuery();
+      }
+      return data;
+    },
     deleteTask: (id) => request(`/${encodeURIComponent(String(id))}`, { method: "DELETE" }),
   });
 }

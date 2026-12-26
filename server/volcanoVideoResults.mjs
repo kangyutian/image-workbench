@@ -15,27 +15,82 @@ export const RESULT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const execFileAsync = promisify(execFile);
 const ffprobePath = ffprobeStatic?.path;
 
-async function isH264(path) {
-  if (!ffprobePath || !ffmpegPath) throw new Error("Video compatibility tools are unavailable on the server.");
-  const { stdout } = await execFileAsync(ffprobePath, ["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json", path], { timeout: 60_000, maxBuffer: 1024 * 1024 });
-  const streams = JSON.parse(stdout).streams || [];
-  const video = streams.find((stream) => stream.codec_type === "video");
-  if (!video) throw new Error("Seedance result contains no video stream.");
-  return String(video.codec_name).toLowerCase() === "h264";
+// Bound probing, decoding and transcoding together, including recovery after a restart.
+let availableVideoSlots = 2;
+const videoWaiters = [];
+async function withVideoTools(work) {
+  if (availableVideoSlots) availableVideoSlots--;
+  else await new Promise(resolve => videoWaiters.push(resolve));
+  try {
+    return await work();
+  } finally {
+    const next = videoWaiters.shift();
+    if (next) next();
+    else availableVideoSlots++;
+  }
+}
+
+class InvalidVideoError extends Error {
+  constructor(message = "Seedance video is incomplete or cannot be decoded.") {
+    super(message);
+  }
+}
+const strictInput = ["-nostdin", "-v", "error", "-xerror", "-err_detect", "explode", "-threads", "2", "-filter_threads", "2", "-i"];
+
+async function runVideoTool(tool, args, timeout) {
+  if (!tool) throw new Error("Video compatibility tools are unavailable on the server.");
+  const { stdout, stderr } = await execFileAsync(tool, args, {
+    timeout: Math.max(1, timeout), killSignal: "SIGKILL", windowsHide: true, maxBuffer: 1024 * 1024,
+  }).catch(error => {
+    if (error.killed || typeof error.code !== "number") throw new Error("Video validation could not finish.");
+    throw new InvalidVideoError();
+  });
+  // Demuxers can report a partial file on stderr and still exit successfully.
+  if (stderr.trim()) throw new InvalidVideoError();
+  return stdout;
+}
+
+async function probeVideo(path) {
+  const stdout = await runVideoTool(ffprobePath, ["-v", "error", "-threads", "2", "-select_streams", "v:0",
+    "-show_entries", "stream=codec_name,duration,nb_frames:stream_disposition=attached_pic:format=duration",
+    "-of", "json", path], 60_000);
+  const { streams, format } = JSON.parse(stdout);
+  const video = streams?.[0];
+  if (!video || video.disposition?.attached_pic) throw new InvalidVideoError("Seedance result contains no video stream.");
+  const duration = Number(video.duration ?? format?.duration);
+  if (!Number.isFinite(duration) || duration <= 0) throw new InvalidVideoError();
+  const frames = Number(video.nb_frames);
+  return { codec: video.codec_name, duration, frames: Number.isSafeInteger(frames) ? frames : 0 };
+}
+
+async function verifyVideo(path, video, original = video) {
+  if (video.codec !== "h264" || video.duration + 0.1 < original.duration) throw new InvalidVideoError();
+  const progress = await runVideoTool(ffmpegPath, [...strictInput, path, "-map", "0:v:0", "-map", "0:a?",
+    "-fps_mode", "passthrough", "-nostats", "-progress", "pipe:1", "-f", "null", "-"], 120_000);
+  // Count actual decoded frames without letting timestamp-driven duplication fill gaps.
+  const frames = Number([...progress.matchAll(/^frame=(\d+)/gm)].at(-1)?.[1]);
+  if (!Number.isSafeInteger(frames) || frames < Math.max(1, video.frames, original.frames)) throw new InvalidVideoError();
 }
 
 async function canReuseResult(path, maxBytes) {
   try {
-    const file = lstatSync(path);
-    if (!file.isFile() || !file.size || file.size > maxBytes || !await isH264(path)) return false;
-    await execFileAsync(ffmpegPath, ["-nostdin", "-v", "error", "-xerror", "-i", path, "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"], {timeout:120_000});
+    const file = lstatSync(path, { throwIfNoEntry: false });
+    if (!file?.isFile() || !file.size || file.size > maxBytes) return false;
+    await verifyVideo(path, await probeVideo(path));
     return true;
-  } catch { return false; }
+  } catch (error) {
+    // A tool timeout or filesystem failure does not prove an existing file is damaged.
+    if (error instanceof InvalidVideoError) return false;
+    throw error;
+  }
 }
 
-async function ensureBrowserCompatibleVideo(path, outputPath, timeoutMs) {
-  if (await isH264(path)) return false;
-  await execFileAsync(ffmpegPath, ["-y", "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-tag:v", "avc1", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", outputPath], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+async function ensureBrowserCompatibleVideo(path, outputPath, timeoutMs, original, maxBytes) {
+  if (original.codec === "h264") return false;
+  await runVideoTool(ffmpegPath, [...strictInput, path, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0",
+    "-c:v", "libx264", "-threads:v", "2", "-fps_mode", "passthrough", "-preset", "veryfast", "-crf", "23",
+    "-pix_fmt", "yuv420p", "-tag:v", "avc1", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+    "-fs", String(maxBytes), "-f", "mp4", outputPath], Math.min(timeoutMs, 300_000));
   return true;
 }
 
@@ -194,31 +249,34 @@ export function createVolcanoVideoResultStore({
     const destination = join(root, `${id}.mp4`);
     const mediaUrl = `/workbench/volcano-video/tasks/${encodeURIComponent(id)}/media`;
     // The process can exit after the atomic rename but before the ledger update.
-    if (existsSync(destination) && await canReuseResult(destination, maxBytes)) return mediaUrl;
+    if (existsSync(destination) && await withVideoTools(() => canReuseResult(destination, maxBytes))) return mediaUrl;
     const storedBytes = readdirSync(root).reduce((total, name) => {
       if (!/^[A-Za-z0-9_-]{1,100}\.mp4$/.test(name)) return total;
       try { return total + statSync(join(root, name)).size; } catch { return total; }
     }, 0);
     if (storedBytes + reservedBytes + maxBytes > maxStorageBytes) throw new Error("Seedance result storage is full; remove older videos before generating more.");
+    const prefix = join(root, `${id}.${process.pid}.${process.hrtime.bigint()}`);
+    const temporary = prefix + ".download.tmp";
+    const compatible = prefix + ".compatible.tmp";
     reservedBytes += maxBytes;
     try {
-      const temporary = join(root, `${id}.${process.pid}.${Date.now()}.download.tmp`);
-      const compatible = join(root, `${id}.${process.pid}.${Date.now()}.compatible.tmp`);
-      try {
-        await downloadVideo(sourceUrl, temporary, {fetchImpl,lookupImpl,maxBytes,timeoutMs,idleTimeoutMs,retryDelayMs});
-        const transcoded = await prepareVideo(temporary, compatible, timeoutMs);
+      await downloadVideo(sourceUrl, temporary, {fetchImpl,lookupImpl,maxBytes,timeoutMs,idleTimeoutMs,retryDelayMs});
+      await withVideoTools(async () => {
+        const original = await probeVideo(temporary);
+        const transcoded = await prepareVideo(temporary, compatible, timeoutMs, original, maxBytes);
         const source = transcoded ? compatible : temporary;
         if (statSync(source).size > maxBytes) throw new Error("Browser-compatible Seedance video exceeds the local storage size limit.");
+        await verifyVideo(source, transcoded ? await probeVideo(source) : original, original);
+        // Another recovery may have finished while this candidate was downloading.
+        if (existsSync(destination) && await canReuseResult(destination, maxBytes)) return;
         renameSync(source, destination);
-        if (existsSync(temporary)) unlinkSync(temporary);
-      } catch (error) {
-        try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* Keep the original storage error. */ }
-        try { if (existsSync(compatible)) unlinkSync(compatible); } catch { /* Keep the original storage error. */ }
-        throw error;
-      }
+      });
       return mediaUrl;
     } finally {
       reservedBytes -= maxBytes;
+      for (const path of [temporary, compatible]) {
+        try { if (existsSync(path)) unlinkSync(path); } catch { /* Pruning handles leftover temporary files. */ }
+      }
     }
   };
 }

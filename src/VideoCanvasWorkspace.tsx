@@ -64,22 +64,26 @@ function readDraft(canvas: Canvas): Canvas | null {
 function CanvasExports({ canvasId, disabled, summary, downloadButton, visible }: {
   canvasId: string; disabled: boolean; summary: string; downloadButton: ReturnType<typeof useVideoDownloads>; visible: boolean;
 }) {
-  const [history, setHistory] = useState<CanvasExport[]>([]);
+  const [history, setHistory] = useState<CanvasExport[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
-  const pending = history.some(job => job.status === "running" || job.status === "queued");
-  const completed = history.filter(job => job.status === "done" && job.url).slice(0, 5);
+  const pending = history?.some(job => job.status === "running" || job.status === "queued");
+  const completed = (history ?? []).filter(job => job.status === "done" && job.url).slice(0, 5);
+  const exportDisabled = disabled || !history || loading || starting || pending;
 
   useEffect(() => {
     let cancelled = false;
     let timer: number;
     let attempts = 0;
+    let failures = 0;
     async function refresh() {
+      setLoading(true);
       try {
         const jobs = await loadCanvasExports(canvasId);
         if (cancelled) return;
+        failures = 0;
         setHistory(jobs);
         setError("");
         if (jobs.some(job => job.status === "running" || job.status === "queued")) {
@@ -87,7 +91,14 @@ function CanvasExports({ canvasId, disabled, summary, downloadButton, visible }:
           else timer = window.setTimeout(refresh, 2000);
         }
       } catch (cause) {
-        if (!cancelled) setError(cause instanceof Error ? cause.message : "无法读取导出记录。");
+        if (cancelled) return;
+        const message = cause instanceof Error ? cause.message : "无法读取导出记录。";
+        if (++failures <= 3) {
+          setError(`${message} 将自动重新查询导出记录。`);
+          timer = window.setTimeout(refresh, 2000 * 2 ** (failures - 1));
+        } else {
+          setError(`${message} 自动查询已暂停，请手动刷新导出记录。`);
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -102,12 +113,12 @@ function CanvasExports({ canvasId, disabled, summary, downloadButton, visible }:
   }
 
   async function exportTimeline() {
-    if (disabled || loading || starting || pending) return;
+    if (exportDisabled) return;
     setStarting(true);
     setError("");
     try {
       const job = await startCanvasExport(canvasId);
-      setHistory(items => [job, ...items]);
+      setHistory(items => [job, ...(items ?? [])]);
       if (job.status === "queued" || job.status === "running") refreshHistory();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "视频合成失败。");
@@ -119,14 +130,14 @@ function CanvasExports({ canvasId, disabled, summary, downloadButton, visible }:
   return <>
     <div className="video-canvas-export-bar">
       <span>{summary}</span>
-      <button type="button" className="primary" disabled={disabled || loading || starting || pending} onClick={() => void exportTimeline()}>
+      <button type="button" className="primary" disabled={exportDisabled} onClick={() => void exportTimeline()}>
         {starting || pending ? "正在合成…" : "合成并导出 MP4"}
       </button>
     </div>
     {error && <div className="video-canvas-toolbar" role="alert">
       <span>{error}</span><button type="button" className="secondary" disabled={loading || starting} onClick={refreshHistory}>刷新导出记录</button>
     </div>}
-    {!error && history[0]?.status === "error" && <p className="inline-error" role="alert">{history[0].error || "最近一次视频合成失败。"}</p>}
+    {!error && history?.[0]?.status === "error" && <p className="inline-error" role="alert">{history[0].error || "最近一次视频合成失败。"}</p>}
     {completed.length > 0 && <section className="video-canvas-export-result" aria-label="最近导出">
       {visible && <video src={completed[0].url} controls controlsList="nodownload" playsInline preload="none" />}
       <div className="video-canvas-downloads">
@@ -153,6 +164,7 @@ export function VideoCanvasWorkspace({ accountId, onUseAssets, visible = true }:
   const drag = useRef<{ id: string; x: number; y: number; originX: number; originY: number } | null>(null);
   const saved = canvases.find(item => item.id === selectedId);
   const active = drafts[selectedId] || saved;
+  const hasExpiredClip = active?.clips?.some(clip => tasks.some(task => task.id === clip.taskId && task.resultExpired));
   const dirty = Boolean(drafts[selectedId]);
   const hasDrafts = Object.keys(drafts).length > 0;
   const conflict = dirty && active?.updatedAt !== saved?.updatedAt;
@@ -276,7 +288,7 @@ export function VideoCanvasWorkspace({ accountId, onUseAssets, visible = true }:
   }
   function addTimelineClip(taskId = clipChoice) {
     const task = tasks.find(item => item.id === taskId);
-    if (!task || task.status !== "done" || !active) return;
+    if (!task || task.status !== "done" || task.resultExpired || !active) return;
     if ((active.clips || []).some(clip => clip.taskId === taskId)) { setError("这个视频片段已经在时间线上。"); return; }
     if ((active.clips || []).length >= 20) { setError("一个时间线最多添加 20 个视频片段。"); return; }
     const length = task.input.duration > 0 ? task.input.duration : 5;
@@ -348,21 +360,21 @@ export function VideoCanvasWorkspace({ accountId, onUseAssets, visible = true }:
     {active && <>
       <section className="video-canvas-timeline" aria-label="成片时间线">
         <div className="video-canvas-toolbar"><div><strong>成片时间线</strong><span>排序片段、设置入点和出点，合成后可预览并下载。</span></div><label>画面比例 <select value={active.aspectRatio || "9:16"} onChange={event => { const aspectRatio = event.target.value as Canvas["aspectRatio"]; edit(current => ({ ...current, aspectRatio })); }}><option value="9:16">9:16 竖屏</option><option value="16:9">16:9 横屏</option><option value="1:1">1:1 方形</option></select></label></div>
-        <div className="video-canvas-toolbar"><label>添加已完成片段 <select value={clipChoice} onChange={event => setClipChoice(event.target.value)}><option value="">选择视频任务</option>{tasks.filter(task => task.status === "done" && !(active.clips || []).some(clip => clip.taskId === task.id)).map(task => <option key={task.id} value={task.id}>{task.input.prompt.slice(0, 52) || task.id}</option>)}</select></label><button type="button" className="secondary" disabled={!clipChoice || Boolean(busy)} onClick={() => addTimelineClip()}>加入时间线</button><span>{(active.clips || []).length}/20 个片段 · 最长 5 分钟</span></div>
+        <div className="video-canvas-toolbar"><label>添加已完成片段 <select value={clipChoice} onChange={event => setClipChoice(event.target.value)}><option value="">选择视频任务</option>{tasks.filter(task => task.status === "done" && !task.resultExpired && !(active.clips || []).some(clip => clip.taskId === task.id)).map(task => <option key={task.id} value={task.id}>{task.input.prompt.slice(0, 52) || task.id}</option>)}</select></label><button type="button" className="secondary" disabled={!clipChoice || Boolean(busy)} onClick={() => addTimelineClip()}>加入时间线</button><span>{(active.clips || []).length}/20 个片段 · 最长 5 分钟</span></div>
         {(active.clips || []).length === 0 ? <div className="video-canvas-timeline-empty">选择已完成的视频片段，按顺序加入时间线。</div> : <div className="video-canvas-clip-list">
           {(active.clips || []).map((clip, index) => {
             const task = tasks.find(item => item.id === clip.taskId);
             const maxTime = task?.input.duration && task.input.duration > 0 ? task.input.duration : 180;
             return <article className="video-canvas-clip" key={clip.taskId}>
-              {visible && task?.results[0]?.url ? <video className="video-canvas-clip-preview" src={task.results[0].url}
+              {visible && !task?.resultExpired && task?.results[0]?.url ? <video className="video-canvas-clip-preview" src={task.results[0].url}
                 poster={`/workbench/volcano-video/tasks/${encodeURIComponent(task.id)}/poster`}
-                controls preload="none" playsInline /> : <div className="video-canvas-clip-preview video-canvas-clip-missing">视频不可用</div>}
+                controls preload="none" playsInline /> : <div className="video-canvas-clip-preview video-canvas-clip-missing">{task?.resultExpired ? "视频已过期" : "视频不可用"}</div>}
               <div className="video-canvas-clip-details"><strong>片段 {String(index + 1).padStart(2, "0")}</strong><span>{task?.input.prompt?.slice(0, 100) || "任务不可访问"}</span><div className="video-canvas-clip-trim"><label>入点（秒）<input type="number" min="0" max={maxTime} step="0.1" value={clip.startSeconds} onChange={event => updateTimelineClip(index, "startSeconds", Number(event.target.value))} /></label><label>出点（秒）<input type="number" min="0.1" max={maxTime} step="0.1" value={clip.endSeconds} onChange={event => updateTimelineClip(index, "endSeconds", Number(event.target.value))} /></label><span>片段时长 {Math.max(0, clip.endSeconds - clip.startSeconds).toFixed(1)} 秒</span></div></div>
               <div className="video-canvas-clip-actions"><button type="button" disabled={index === 0 || Boolean(busy)} onClick={() => moveTimelineClip(index, -1)}>上移</button><button type="button" disabled={index === (active.clips || []).length - 1 || Boolean(busy)} onClick={() => moveTimelineClip(index, 1)}>下移</button><button type="button" disabled={Boolean(busy)} onClick={() => changeClips((active.clips || []).filter((_, at) => at !== index))}>移除</button></div>
             </article>;
           })}
         </div>}
-        <CanvasExports key={active.id} canvasId={active.id} visible={visible} downloadButton={downloadButton} disabled={!active.clips?.length || dirty || Boolean(busy)}
+        <CanvasExports key={active.id} canvasId={active.id} visible={visible} downloadButton={downloadButton} disabled={!active.clips?.length || hasExpiredClip || dirty || Boolean(busy)}
           summary={`合计 ${(active.clips || []).reduce((total, clip) => total + clip.endSeconds - clip.startSeconds, 0).toFixed(1)} 秒${dirty ? " · 请先保存修改" : ""}`} />
       </section>
       <div className="video-canvas-toolbar"><label>添加素材 <select defaultValue="" onChange={event => { addNode("asset", event.target.value); event.target.value = ""; }}><option value="">选择素材</option>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}</select></label><label>添加任务 <select defaultValue="" onChange={event => { addNode("task", event.target.value); event.target.value = ""; }}><option value="">选择视频任务</option>{tasks.map(task => <option key={task.id} value={task.id}>{task.input.prompt.slice(0, 35) || task.id}</option>)}</select></label><span>拖动节点调整位置；点击两个节点的“连线”建立关系。</span></div>

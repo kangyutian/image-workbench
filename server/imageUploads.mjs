@@ -184,7 +184,7 @@ export function purgeExpiredStagedUploads({
 
 export function publicTask(task) {
   const clone = JSON.parse(JSON.stringify(task));
-    for (const key of ["owner", "accountId", "predictionId", "predictionIds", "predictionSettlements", "billingRecords", "amountUsd", "billingSync", "expectedPredictionCount", "providerTaskId", "providerResponse", "providerVideoUrl", "submissionStartedAt", "submissionTag", "submissionDigest", "reviewedBy", "volcanoCredential"]) delete clone[key];
+    for (const key of ["owner", "accountId", "predictionId", "predictionIds", "predictionSlots", "predictionSettlements", "billingRecords", "amountUsd", "billingSync", "expectedPredictionCount", "providerTaskId", "providerResponse", "providerVideoUrl", "submissionStartedAt", "submissionTag", "submissionDigest", "reviewedBy", "volcanoCredential"]) delete clone[key];
   if (clone.input && typeof clone.input === "object") {
     delete clone.input.idempotencyKey;
     delete clone.input.requestFingerprint;

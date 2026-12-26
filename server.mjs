@@ -34,7 +34,8 @@ import { deductionsConfigured, readDeductions } from "./server/momaDeductions.mj
 import { UsageSynchronizer } from "./server/usageSynchronizer.mjs";
 import { normalizeUsageModule, normalizeUsageRange, summarizeUsage } from "./server/usageStats.mjs";
 import { usageResponse } from "./server/usageApi.mjs";
-import { mergePredictionIds, mergeResultUrls, predictionIdsFromResponse, reconcileRecoveryResults, recoveryPredictionIds } from "./server/predictionResults.mjs";
+import { predictionIdsFromResponse } from "./server/predictionResults.mjs";
+import { cancelOrdinary, retryOrdinary, runOrdinaryTask, taskSlots } from "./server/ordinaryTasks.mjs";
 import { PRODUCT_SUITE_MAX_PRODUCT_IMAGES, PRODUCT_SUITE_MODELS, PRODUCT_SUITE_SLOTS, buildProductSuitePrompts, normalizeProductSuiteInput, productSuiteGenerationPlan, productSuiteGenerationPrompt, productSuiteImageModel, productSuiteModelProfilePrompt, productSuiteReferenceImages, validateProductSuiteInput } from "./server/productSuiteModels.mjs";
 import { analyzeModelReferenceImage } from "./server/modelReferenceAnalysis.mjs";
 import { composeSubjectOnFixedBackground, imageBufferDataUrl, prepareComposedImageForUpload } from "./server/imageComposition.mjs";
@@ -64,7 +65,7 @@ import { CME_VIDEO_API_BASE_URL, CME_VIDEO_MODELS, cmeVideoFetch, createVolcanoV
 import { runVolcanoVideoTask } from "./server/volcanoVideoWorker.mjs";
 import { blocksBindingChange, createVolcanoBindings } from "./server/volcanoVideoCredentials.mjs";
 import { createVolcanoAccountKeyStore } from "./server/volcanoVideoAccountKeys.mjs";
-import { createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
+import { RESULT_RETENTION_MS, createVolcanoVideoResultStore, pruneVolcanoVideoResults } from "./server/volcanoVideoResults.mjs";
 import { createVideoGallery, galleryPoster } from "./server/volcanoVideoGallery.mjs";
 import { AssetLibrary, canViewAsset, inspectAssetFile, validateAssetMetadata } from "./server/assetLibrary.mjs";
 import { createVideoUploads } from "./server/videoUploads.mjs";
@@ -123,7 +124,7 @@ const videoRemixStore = new VideoRemixStore({ file: videoRemixesFile });
 const stagedUploadStore = new TaskStore({ file: stagedUploadsFile });
 const videoUploads = createVideoUploads({ root: resolve("data", "video-upload-parts"), publish: publishVideoUpload });
 const mcpUploadStore = new McpUploadStore({ file: mcpUploadsFile });
-const mcpIdempotencyStore = new McpIdempotencyStore({ file: mcpIdempotencyFile });
+const mcpIdempotencyStore = new McpIdempotencyStore({ file: mcpIdempotencyFile, database });
 const usageLedger = new UsageLedger({ file: usageLedgerFile, database });
 const taskScheduler = new TaskScheduler({
   maxConcurrent: Number(process.env.WORKBENCH_MAX_CONCURRENT_GENERATIONS || 2),
@@ -608,6 +609,7 @@ async function wavespeedFetch(path, options = {}, request = {}) {
     const message = body?.error || body?.message || `WaveSpeedAI request failed with ${response.status}`;
     const error = new Error(message);
     error.statusCode = response.status;
+    error.rejectedBeforeAcceptance = [400,401,403,404,413,415,422,429].includes(response.status);
     throw error;
   }
 
@@ -732,7 +734,9 @@ async function pollPrediction(id, request) {
     }
 
     if (status === "failed" || status === "error" || error) {
-      throw new Error(error || "WaveSpeedAI 任务生成失败。");
+      throw Object.assign(new Error(error || "WaveSpeedAI 任务生成失败。"), {
+        predictionFailed: status === "failed" || status === "error",
+      });
     }
 
     await sleep(2000);
@@ -913,7 +917,34 @@ function createVideoRemixProject(input, owner) {
   });
 }
 
-async function queueVideoRemixStoryboardShot(project, shot, owner) {
+// A shot must be claimed in the same turn as creating its task. No await
+// between this check and recording the new ID, including bulk generation.
+function resumeRemixShot(project, shot, stage, owner) {
+  if ([shot.imageStatus, shot.videoStatus].some(status => ["queued","running"].includes(status))) {
+    throw Object.assign(new Error("该镜头仍在生成，请等待本次任务完成。"), {statusCode:409});
+  }
+  const previous = taskStore.get(shot[stage + "TaskId"]);
+  if (!previous) return null;
+  const slots = taskSlots(previous);
+  if (previous.submissionUncertain || slots.some(slot => slot.state === "submitting")) {
+    throw Object.assign(new Error("原任务尚未确认，请先核对上游记录。"), {statusCode:409});
+  }
+  const canQuery = slots.some(slot => slot.state === "query" && slot.id);
+  if (previous.status !== "error" || (!canQuery && !previous.resumeAvailable)) return null;
+  if (!canQuery || !ownsTask(previous, owner) || isVolcanoVideoTask(previous) ||
+      previous.remixProjectId !== project.id || previous.remixShotId !== shot.id ||
+      previous.remixStage !== (stage === "image" ? "storyboard" : "video")) {
+    throw Object.assign(new Error("原任务与镜头不匹配，请核对任务记录。"), {statusCode:409});
+  }
+  const task = patchTaskAndUsage(previous.id, {status:"queued", resumeAvailable:false, retryable:false, error:""});
+  videoRemixStore.patchShot(project.id, shot.id, {[stage+"Status"]:"queued", [stage+"Error"]:""});
+  taskScheduler.enqueue(task);
+  return task;
+}
+
+function queueVideoRemixStoryboardShot(project, shot, owner) {
+  const resumed = resumeRemixShot(project, shot, "image", owner);
+  if (resumed) return resumed;
   const references = [shot.sourceFrame, ...(project.productImages || [])].filter(Boolean).map((media) => ({
     id: media.mediaId,
     fileName: media.fileName,
@@ -921,15 +952,17 @@ async function queueVideoRemixStoryboardShot(project, shot, owner) {
     dataUrl: videoRemixMediaDataUrl(project, media),
   }));
   const request = imageRequestForShot(project, shot, references);
-  const task = await createWorkbenchTask({ ...request, ...remixTaskMetadata(project.id, shot.id, "storyboard") }, owner, { authorizedModule: "remix" });
+  const task = createWorkbenchTask({ ...request, ...remixTaskMetadata(project.id, shot.id, "storyboard") }, owner, { authorizedModule: "remix" });
   videoRemixStore.patchShot(project.id, shot.id, { imageStatus: "queued", imageTaskId: task.id, imageResultUrl: "", imageError: "", imageApprovedAt: null, videoStatus: "idle", videoTaskId: "", videoResultUrl: "", videoError: "" });
   taskScheduler.enqueue(task);
   return task;
 }
 
-async function queueVideoRemixVideoShot(project, shot, owner) {
+function queueVideoRemixVideoShot(project, shot, owner) {
+  const resumed = resumeRemixShot(project, shot, "video", owner);
+  if (resumed) return resumed;
   const request = videoRequestForShot(project, shot);
-  const task = await createWorkbenchTask({ ...request, ...remixTaskMetadata(project.id, shot.id, "video") }, owner, { authorizedModule: "remix" });
+  const task = createWorkbenchTask({ ...request, ...remixTaskMetadata(project.id, shot.id, "video") }, owner, { authorizedModule: "remix" });
   videoRemixStore.patchShot(project.id, shot.id, { videoStatus: "queued", videoTaskId: task.id, videoResultUrl: "", videoError: "" });
   taskScheduler.enqueue(task);
   return task;
@@ -976,7 +1009,7 @@ function productSuitePromptValues(normalized) {
   };
 }
 
-function createProductSuiteTask(input, owner, { uploadStore = stagedUploadStore } = {}) {
+function createProductSuiteTask(input, owner, { uploadStore = stagedUploadStore, reservedId } = {}) {
   if (!canUseModule(owner, "suite")) throw Object.assign(new Error("你没有商品套图的使用权限。"), { statusCode: 403 });
   const ownerInfo = ownerIdentity(owner);
   const modelReferenceImage = input?.modelReferenceImage || null;
@@ -993,7 +1026,7 @@ function createProductSuiteTask(input, owner, { uploadStore = stagedUploadStore 
     values: productSuitePromptValues(normalized),
   });
   const prompts = promptSelection.prompts;
-  const id = taskId();
+  const id = reservedId ?? taskId();
   const allImages = [...sourceImages, ...backgroundImages, ...(modelReferenceImage ? [modelReferenceImage] : [])];
   const uploadReferences = allImages.filter((image) => image?.stagedUploadId);
   const claimedByUploadId = new Map();
@@ -1267,12 +1300,13 @@ async function executeProductSuiteTask(queuedTask) {
       }
     }
     stage = "background-upload";
-    let backgroundUrl = suite.input.backgroundMode === "custom" && suite.backgroundImage ? suite.backgroundUrl || "" : "";
+    let backgroundUrl = suite.input.backgroundMode === "custom" ? suite.backgroundUrl || "" : "";
     if (!backgroundUrl && suite.input.backgroundMode === "custom" && suite.backgroundImage) {
       backgroundUrl = await uploadMedia(suite.backgroundImage, "image", productSuiteImageModel(suite.input.model));
       productSuiteStore.patch(suite.id, { productImageUrl: productUrl, backgroundUrl, backgroundImage: null });
       cleanupStagedMediaReferences([suite.backgroundImage]);
     }
+    if (suite.input.backgroundMode === "custom" && !backgroundUrl) throw new Error("自定义背景已失效，请重新上传背景图。");
     productSuiteStore.patch(suite.id, { productImageUrl: productUrl, backgroundUrl });
 
     stage = "model-reference-upload";
@@ -1426,7 +1460,7 @@ function createMcpOperationsFor(owner) {
       if (!result) throw Object.assign(new Error("上传记录不存在。"), { statusCode: 404 });
       return result;
     },
-    createTask: (input, taskOwner) => createWorkbenchTask(input, taskOwner, { uploadStore: mcpUploadStore }),
+    createTask: (input, taskOwner, reservedId) => createWorkbenchTask(input, taskOwner, { uploadStore: mcpUploadStore, reservedId }),
     enqueue: (task) => taskScheduler.enqueue(task),
     publicTask,
     publicSuite: publicSuiteResult,
@@ -1450,19 +1484,16 @@ function createMcpOperationsFor(owner) {
       const suite = mcpSuiteOrNotFound(suiteId, suiteOwner);
       return { suite_id: suite.id, download_url: mcpDownloadUrl(suiteOwner, "suite", suite.id), expires_in_seconds: 900 };
     },
-    createProductSuite: (input, suiteOwner) => createProductSuiteTask(input, suiteOwner, { uploadStore: mcpUploadStore }),
-    retryTask: ({ taskId: targetTaskId, owner: taskOwner }) => {
+    createProductSuite: (input, suiteOwner, reservedId) => createProductSuiteTask(input, suiteOwner, { uploadStore: mcpUploadStore, reservedId }),
+    retryTask: ({ taskId: targetTaskId, owner: taskOwner, reservedId }) => {
       const task = mcpTaskOrNotFound(targetTaskId, taskOwner);
-      const retry = createTaskAndUsage({ id: taskId(), owner: taskOwner, kind: task.kind, expectedPredictionCount: task.expectedPredictionCount || (task.kind === "video" ? 1 : Math.max(1, Math.min(8, Number(task.input?.count) || 1))), status: "queued", input: task.input, results: [], error: "", predictionId: null, predictionIds: [], retryOf: task.id });
-      taskScheduler.enqueue(retry);
-      return retry;
+      return retryWorkbenchTask(task, taskOwner, reservedId);
     },
     cancelTask: ({ taskId, owner: taskOwner }) => {
       const task = mcpTaskOrNotFound(taskId, taskOwner);
-      const status = task.status === "queued" ? "cancelled" : "cancel_requested";
-      return patchTaskAndUsage(task.id, { status, cancelledAt: new Date().toISOString() }, true);
+      return cancelOrdinary(task, patchTaskAndUsage);
     },
-    retryProductSuiteSlot: ({ suiteId, slot, owner: suiteOwner }) => {
+    retryProductSuiteSlot: ({ suiteId, slot, owner: suiteOwner, reservedId }) => {
       const suite = mcpSuiteOrNotFound(suiteId, suiteOwner);
       if (!PRODUCT_SUITE_SLOTS.some((item) => item.slot === slot)) throw Object.assign(new Error("无效的商品套图画面。"), { statusCode: 400 });
       if (suiteBusy(suiteId)) throw Object.assign(new Error("该套图已有任务在运行，请稍后再试。"), {statusCode:409});
@@ -1471,7 +1502,7 @@ function createMcpOperationsFor(owner) {
       if (slot === "model-front" && suite.modelReferenceImage) {
         productSuiteStore.patch(suiteId, { modelReferenceAnalysis: null, modelReferenceAnalysisStatus: "queued", modelReferenceAnalysisUsage: null, input: { ...suite.input, modelReferenceAnalysis: null } });
       }
-      const task = taskStore.create({ id: taskId(), owner: suiteOwner.username, accountId: suiteOwner.accountId, kind: "suite", suiteId, suiteRetrySlot: slot, status: "queued", results: [], error: "" });
+      const task = taskStore.create({ id: reservedId ?? taskId(), owner: suiteOwner.username, accountId: suiteOwner.accountId, kind: "suite", suiteId, suiteRetrySlot: slot, status: "queued", results: [], error: "" });
       productSuiteStore.patch(suiteId, { status: "queued" });
       taskScheduler.enqueue(task);
       return { suite: productSuiteStore.get(suiteId), task };
@@ -1546,87 +1577,39 @@ async function prepareVideoTaskMedia(task, request) {
   return prepared;
 }
 
+async function prepareOrdinaryTask(task) {
+  const request = task.input;
+  if (task.kind === "video") return {request:await prepareVideoTaskMedia(task, request)};
+  const imageInputs = Array.isArray(request.images) ? request.images : [];
+  const images = await uploadImagesInParallel(imageInputs, image => uploadMedia(image, "image", request));
+  if (imageInputs.some(image => image?.stagedPath)) {
+    request.images = imageInputs.map(({stagedPath, stagedUploadId, ...metadata}, index) => ({...metadata, dataUrl:images[index]}));
+    patchTaskAndUsage(task.id, {input:request});
+    cleanupStagedMediaReferences(imageInputs);
+  }
+  return {request, images};
+}
+
+async function submitOrdinaryPrediction({request, images}) {
+  if (images) return submitOnePrediction(request, images);
+  const model = videoModelInfo(request.modelId);
+  const body = await wavespeedFetch(`/${model.endpoint}`, {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(videoPayloadFor(request)),
+  }, request);
+  const [id] = predictionIdsFromResponse(body);
+  if (id) predictionRequests.set(id, {provider:request.provider, nanoModel:request.nanoModel});
+  return {id, images:outputUrlsFrom(body)};
+}
+
 async function executeWorkbenchTask(queuedTask) {
   if (queuedTask?.kind === "suite") return executeProductSuiteTask(queuedTask);
   const task = taskStore.get(queuedTask.id);
   if (!task || task.status === "cancelled" || task.status === "done") return;
   if (isVolcanoVideoTask(task)) return executeVolcanoVideoTask(task);
-  try {
-    patchTaskAndUsage(task.id, { status: "running", error: "" });
-    const request = task.input;
-    const existingPredictionIds = recoveryPredictionIds(task);
-    if (existingPredictionIds.length) {
-      const settled = await Promise.allSettled(existingPredictionIds.map((id) => pollPrediction(id, request)));
-      const recovery = reconcileRecoveryResults(task.results, settled);
-      const urls = recovery.urls;
-      const expectedPredictionCount = Number(task.expectedPredictionCount) || 0;
-      if (recovery.failedCount > 0 || expectedPredictionCount > existingPredictionIds.length) {
-        patchTaskAndUsage(task.id, {
-          status: "error",
-          results: urls.map((url) => ({ url })),
-          error: recovery.failedCount > 0 ? recovery.error : "Task recovery found fewer submitted predictions than expected; retry is required before completion.",
-        }, true);
-        return;
-      }
-      patchTaskAndUsage(task.id, { status: task.status === "cancel_requested" ? "cancelled" : "done", results: urls.map((url) => ({ url })), error: "" }, true);
-      return;
-    }
-    if (task.kind === "video") {
-      const preparedRequest = await prepareVideoTaskMedia(task, request);
-      const model = videoModelInfo(preparedRequest.modelId);
-      const body = await wavespeedFetch(`/${model.endpoint}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(videoPayloadFor(preparedRequest)) }, preparedRequest);
-      const immediate = outputUrlsFrom(body);
-      const [predictionId] = predictionIdsFromResponse(body);
-      if (predictionId) predictionRequests.set(predictionId, { provider: preparedRequest.provider, nanoModel: preparedRequest.nanoModel });
-      if (immediate.length) {
-        const predictionIds = mergePredictionIds(task.predictionIds, predictionId ? [predictionId] : []);
-        patchTaskAndUsage(task.id, {
-          status: "done",
-          results: mergeResultUrls(task.results, immediate).map((url) => ({ url })),
-          ...(predictionIds.length ? { predictionId: predictionIds[0], predictionIds } : {}),
-          error: "",
-        }, true);
-        return;
-      }
-      if (!predictionId) throw new Error("WaveSpeedAI 没有返回任务 ID。");
-      const predictionIds = mergePredictionIds(task.predictionIds, [predictionId]);
-      patchTaskAndUsage(task.id, { predictionId: predictionIds[0], predictionIds });
-      const urls = await pollPrediction(predictionId, preparedRequest);
-      patchTaskAndUsage(task.id, { status: "done", results: mergeResultUrls(task.results, urls).map((url) => ({ url })), error: "" }, true);
-      return;
-    }
-    const imageInputs = Array.isArray(request.images) ? request.images : [];
-    const images = await uploadImagesInParallel(imageInputs, (image) => uploadMedia(image, "image", request));
-    if (imageInputs.some((image) => image?.stagedPath)) {
-      const persistedImages = imageInputs.map((image, index) => {
-        const { stagedPath, stagedUploadId, ...metadata } = image;
-        return { ...metadata, dataUrl: images[index] };
-      });
-      request.images = persistedImages;
-      patchTaskAndUsage(task.id, { input: request });
-      cleanupStagedMediaReferences(imageInputs);
-    }
-    const count = Math.max(1, Math.min(8, Number(request.count) || 1));
-    const batches = [];
-    const submits = request.provider === "grok" || isKlingImageRequest(request) || isEditMultiRequest(request) ? 1 : count;
-    let predictionIds = [...(task.predictionIds || [])];
-    for (let index = 0; index < submits; index += 1) {
-      const batch = await submitOnePrediction(request, images);
-      batches.push(batch);
-      if (batch.id) {
-        predictionIds = mergePredictionIds(predictionIds, [batch.id]);
-        patchTaskAndUsage(task.id, { predictionId: predictionIds[0], predictionIds });
-      }
-    }
-    const urls = batches.flatMap((batch) => batch.images || []);
-    const ids = batches.flatMap((batch) => batch.id && !batch.completed ? [batch.id] : []);
-    const resolved = (await Promise.all(ids.map((id) => pollPrediction(id, request)))).flat();
-    patchTaskAndUsage(task.id, { status: "done", results: mergeResultUrls(task.results, [...urls, ...resolved]).map((url) => ({ url })), error: "" }, true);
-  } catch (error) {
-    taskStore.patch(task.id, { status: "error", error: error instanceof Error ? error.message : "任务执行失败，请稍后重试。" });
-    syncVideoRemixChildTask(task.id);
-  }
-  recordUsageTask(taskStore.get(task.id), true);
+  return runOrdinaryTask(task, {
+    read:id => taskStore.get(id), patch:patchTaskAndUsage, prepare:prepareOrdinaryTask,
+    submit:submitOrdinaryPrediction, poll:pollPrediction,
+  });
 }
 
 async function executeVolcanoVideoTask(task) {
@@ -1894,12 +1877,11 @@ async function handleVideoRemixStoryboardGenerate(req, res, owner) {
   const queued = [];
   try {
     for (const shot of project.shots) {
-      if (["queued", "running"].includes(shot.imageStatus) || shot.imageStatus === "approved") continue;
-      queued.push(await queueVideoRemixStoryboardShot(videoRemixStore.get(id), shot, owner));
+      if (["queued","running","approved","ready"].includes(shot.imageStatus)) continue;
+      queued.push(queueVideoRemixStoryboardShot(project, shot, owner));
     }
     sendJson(res, 202, { project: publicVideoRemixResult(videoRemixStore.patch(id, { status: queued.length ? "running" : project.status, error: "" })), taskIds: queued.map((task) => task.id) });
   } catch (error) {
-    videoRemixStore.failQueuedShots(id, error instanceof Error ? error.message : "分镜图任务创建失败。", "image");
     sendJson(res, Number(error?.statusCode || 502), { message: error instanceof Error ? error.message : "分镜图任务创建失败。" });
   }
 }
@@ -1912,7 +1894,7 @@ async function handleVideoRemixImageRetry(req, res, owner) {
   const shot = project?.shots?.find((item) => item.id === shotId);
   if (!project || !shot) return sendJson(res, 404, { message: "视频再生镜头不存在。" });
   try {
-    const task = await queueVideoRemixStoryboardShot(project, shot, owner);
+    const task = queueVideoRemixStoryboardShot(project, shot, owner);
     sendJson(res, 202, { project: publicVideoRemixResult(videoRemixStore.get(id)), taskId: task.id });
   } catch (error) {
     sendJson(res, Number(error?.statusCode || 502), { message: error instanceof Error ? error.message : "镜头重生成失败。" });
@@ -1940,11 +1922,10 @@ async function handleVideoRemixVideoGenerate(req, res, owner) {
   try {
     for (const shot of project.shots) {
       if (["queued", "running", "done"].includes(shot.videoStatus)) continue;
-      queued.push(await queueVideoRemixVideoShot(videoRemixStore.get(id), shot, owner));
+      queued.push(queueVideoRemixVideoShot(project, shot, owner));
     }
     sendJson(res, 202, { project: publicVideoRemixResult(videoRemixStore.patch(id, { status: queued.length ? "running" : project.status, error: "" })), taskIds: queued.map((task) => task.id) });
   } catch (error) {
-    videoRemixStore.failQueuedShots(id, error instanceof Error ? error.message : "视频任务创建失败。", "video");
     sendJson(res, Number(error?.statusCode || 502), { message: error instanceof Error ? error.message : "视频任务创建失败。" });
   }
 }
@@ -1958,7 +1939,7 @@ async function handleVideoRemixVideoRetry(req, res, owner) {
   if (!project || !shot) return sendJson(res, 404, { message: "视频再生镜头不存在。" });
   if (shot.imageStatus !== "approved") return sendJson(res, 400, { message: "请先确认该镜头的分镜图。" });
   try {
-    const task = await queueVideoRemixVideoShot(project, shot, owner);
+    const task = queueVideoRemixVideoShot(project, shot, owner);
     sendJson(res, 202, { project: publicVideoRemixResult(videoRemixStore.get(id)), taskId: task.id });
   } catch (error) {
     sendJson(res, Number(error?.statusCode || 502), { message: error instanceof Error ? error.message : "视频重生成失败。" });
@@ -2008,7 +1989,7 @@ function claimVideoReferences(input, owner, taskIdentifier, uploadStore) {
   };
 }
 
-async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadStore, authorizedModule = null } = {}) {
+function createWorkbenchTask(input, owner, { uploadStore = stagedUploadStore, authorizedModule = null, reservedId } = {}) {
   if (!authorizedModule && (input?.remixProjectId || input?.remixShotId || input?.remixStage || input?.credentialScope)) throw Object.assign(new Error("任务包含不允许的内部参数。"), { statusCode: 400 });
   const module = authorizedModule || (input?.kind === "video" ? "video" : input?.mode === "product-cutout" ? "cutout" : input?.preset === "print-extraction" ? "print" : "image");
   if (!canUseModule(owner, module)) throw Object.assign(new Error("你没有此模块的使用权限。"), { statusCode: 403 });
@@ -2019,7 +2000,7 @@ async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadSto
     const normalized = { ...input, kind: "video" };
     const errors = validateVideoInput(normalized);
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
-    const id = taskId();
+    const id = reservedId ?? taskId();
     const claimed = claimVideoReferences(normalized, ownerInfo, id, uploadStore);
     return createTaskAndUsage({ id, owner: ownerInfo, kind: "video", ...remixMetadata, expectedPredictionCount: 1, status: "queued", input: claimed, results: [], error: "", predictionId: null, predictionIds: [] });
   }
@@ -2028,7 +2009,7 @@ async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadSto
     const images = Array.isArray(input.images) ? input.images : [];
     const errors = validateCutoutInput(normalized, images);
     if (errors.length) throw Object.assign(new Error(errors[0]), { statusCode: 400 });
-    const id = taskId();
+    const id = reservedId ?? taskId();
     const referencedUploads = images.filter((image) => image?.stagedUploadId);
     if (referencedUploads.length > 0 && referencedUploads.length !== images.length) {
       throw Object.assign(new Error("图片上传状态不一致，请重新上传后再试。"), { statusCode: 400 });
@@ -2051,7 +2032,7 @@ async function createWorkbenchTask(input, owner, { uploadStore = stagedUploadSto
   }
   if (!input?.prompt?.trim()) throw Object.assign(new Error("请先输入提示词。"), { statusCode: 400 });
   normalizeRequestOptions(input);
-  const id = taskId();
+  const id = reservedId ?? taskId();
   const images = Array.isArray(input.images) ? input.images : [];
     if (isGrokImageRequest(input)) {
       const errors = validateGrokImageInput(input, images);
@@ -2266,6 +2247,13 @@ function publicVideoTask(task, owner) {
   const estimate = videoCostForOwner(task,owner);
   if (estimate !== null) result.estimatedMicroCny = estimate;
   result.missingReferences = missingVideoReferences(task, owner);
+  if (task.status === "done") {
+    const file = statSync(join(volcanoVideoResultsRoot, task.id + ".mp4"), {throwIfNoEntry:false});
+    if (!file?.isFile() || !file.size || Date.now() - file.mtimeMs > RESULT_RETENTION_MS) {
+      result.resultExpired = true;
+      result.results = [];
+    }
+  }
   if (result.resumeAvailable) {
     try { volcanoKeyForTask(task); }
     catch (error) { result.resumeAvailable = false; result.retryable = false; result.warning = error.message; }
@@ -2470,6 +2458,14 @@ function ownsTask(task, owner) {
   return Boolean(task && (task.accountId ? task.accountId === owner.accountId : task.owner === owner.username));
 }
 
+function retryWorkbenchTask(task, owner, reservedId) {
+  return retryOrdinary(task, {
+    list:() => taskStore.list(owner.accountId), patch:patchTaskAndUsage,
+    create:input => createTaskAndUsage({...input, id:reservedId ?? taskId(), owner}),
+    enqueue:item => taskScheduler.enqueue(item),
+  });
+}
+
 function handleTaskRetry(req, res, owner) {
   const id = decodeURIComponent(req.url.match(/^\/workbench\/tasks\/([^/]+)\/retry/)?.[1] || "");
   const task = taskStore.get(id);
@@ -2477,9 +2473,12 @@ function handleTaskRetry(req, res, owner) {
   if (task && !ownsTask(task, owner)) return sendJson(res, 404, { message: "Task not found." });
   if (!task || task.owner !== owner.username) return sendJson(res, 404, { message: "任务不存在。" });
   if (!canUseModule(owner, moduleForTask(task))) return sendJson(res, 403, { message: "你没有此模块的使用权限。" });
-  const retry = createTaskAndUsage({ id: taskId(), owner, kind: task.kind, expectedPredictionCount: task.expectedPredictionCount || (task.kind === "video" ? 1 : Math.max(1, Math.min(8, Number(task.input?.count) || 1))), status: "queued", input: task.input, results: [], error: "", predictionId: null, predictionIds: [], retryOf: task.id });
-  taskScheduler.enqueue(retry);
-  sendJson(res, 201, { task: publicTask(retry) });
+  try {
+    const retry = retryWorkbenchTask(task, owner);
+    sendJson(res, retry.id === task.id ? 202 : 201, {task:publicTask(retry)});
+  } catch (error) {
+    sendJson(res, error.statusCode || 500, {message:error.statusCode ? error.message : "无法恢复任务，请刷新后核对。"});
+  }
 }
 
 function handleTaskCancel(req, res, owner) {
@@ -2489,8 +2488,11 @@ function handleTaskCancel(req, res, owner) {
   if (task && !ownsTask(task, owner)) return sendJson(res, 404, { message: "Task not found." });
   if (!task || task.owner !== owner.username) return sendJson(res, 404, { message: "任务不存在。" });
   if (!canUseModule(owner, moduleForTask(task))) return sendJson(res, 403, { message: "你没有此模块的使用权限。" });
-  const status = task.status === "queued" ? "cancelled" : "cancel_requested";
-  sendJson(res, 200, { task: publicTask(patchTaskAndUsage(id, { status, cancelledAt: new Date().toISOString() }, true)) });
+  try {
+    sendJson(res, 200, { task: publicTask(cancelOrdinary(task, patchTaskAndUsage)) });
+  } catch (error) {
+    sendJson(res, error.statusCode || 500, {message:error.statusCode ? error.message : "无法取消任务，请刷新后核对。"});
+  }
 }
 
 function requireUser(req, res) {
@@ -2671,6 +2673,7 @@ async function publishVideoUpload(path, metadata, actor) {
   const { mimeType, size, name:fileName } = metadata;
   const extension = { "image/png":"png", "image/jpeg":"jpg", "image/webp":"webp", "image/gif":"gif" }[mimeType];
   if (!extension) throw new Error("参考图片仅支持 JPG、PNG、WebP 和 GIF。");
+  await inspectAssetFile(path, mimeType);
   const stagedPath = join(uploadId, "0." + extension);
   try {
     mkdirSync(join(stagedImagesRoot,uploadId), { recursive:true, mode:0o700 });
@@ -2778,6 +2781,7 @@ function handleCurrentUser(req, res) {
 }
 
 function handleLogout(req, res) {
+  if (!requireUser(req, res)) return;
   sendJson(res, 200, { ok: true }, { "set-cookie": clearSessionCookie(req) });
 }
 
@@ -3324,7 +3328,7 @@ function serveStatic(req, res) {
 }
 
 const httpServer = createServer((req, res) => {
-  if (/^\/(?:auth\/|workbench\/volcano-video\/)/.test(req.url || "")) {
+  if (/^\/(?:auth|workbench|admin|wavespeed)\//.test(req.url || "")) {
     res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Vary", "Cookie, X-Workbench-Account");
   }
@@ -3482,12 +3486,14 @@ const httpServer = createServer((req, res) => {
   }
 
   const upload = req.url?.match(/^\/workbench\/volcano-video\/uploads\/([a-f0-9-]{36})(?:\?[^#]*)?$/);
-  if (upload && req.method === "PUT") {
+  if (upload && (req.method === "PUT" || req.method === "GET")) {
     const user = requireVolcanoVideoUser(req, res);
     if (!user) return;
     if (!req.headers["x-workbench-account"]) return sendJson(res, 412, {message:"请刷新页面后重新上传。"});
-    void videoUploads.receive(req, user, upload[1]).then(result => {
-      if (!res.destroyed) sendJson(res, result.asset || result.media ? 201 : 200, result);
+    const check = req.method === "GET";
+    const operation = check ? videoUploads.status : videoUploads.receive;
+    void operation(req, user, upload[1]).then(result => {
+      if (!res.destroyed) sendJson(res, !check && (result.asset || result.media) ? 201 : 200, result);
     }).catch(error => {
       if (res.destroyed) return;
       if (error.code) return sendJson(res, 503, {message:"服务器暂时无法保存上传分段。"});

@@ -1,6 +1,7 @@
-import { volcanoVideoPayloadFor, volcanoVideoStatus } from "./volcanoVideo.mjs";
+import { validateVolcanoVideoQuery, volcanoVideoPayloadFor, volcanoVideoStatus, volcanoVideoUrlFrom } from "./volcanoVideo.mjs";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const QUERY_RETRY_DELAYS = [1000, 2000, 4000];
 
 const AMBIGUOUS_SUBMISSION_WARNING = "上游是否已接单还不确定。请先核对上游任务记录，以免重复生成和计费。";
 const PROVIDER_URL_WARNING = "The provider video URL expires in 24 hours; save it locally if you need it later.";
@@ -18,29 +19,10 @@ function isLocallyCancelled(task) {
   return task?.status === "cancelled" || task?.status === "cancel_requested";
 }
 
-function videoUrlFrom(response) {
-  const visit = (value) => {
-    if (typeof value === "string") return "";
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        const found = visit(item);
-        if (found) return found;
-      }
-      return "";
-    }
-    if (!value || typeof value !== "object") return "";
-
-    for (const key of ["video_url", "videoUrl", "output_url", "url"]) {
-      if (typeof value[key] === "string" && value[key]) return value[key];
-    }
-    for (const key of ["content", "output", "data", "video", "result"]) {
-      const found = visit(value[key]);
-      if (found) return found;
-    }
-    return "";
-  };
-
-  return visit(response);
+function isTransientQueryError(error) {
+  const status = Number(error?.statusCode ?? error?.status);
+  // Transport errors and unusable successful responses have no HTTP error status.
+  return !status || status === 408 || status === 429 || (status >= 500 && status < 600);
 }
 
 function providerFields(response, fallbackStatus) {
@@ -102,11 +84,14 @@ export async function runVolcanoVideoTask({
     return localTask;
   }
 
-  const initialTask = await refreshTask();
-  if (isLocallyCancelled(initialTask)) {
-    if (initialTask.status === "cancel_requested") await patch({ status: "cancelled" });
+  async function finishCancellation() {
+    if (localTask.status === "cancel_requested") {
+      await patch({ status: "cancelled", resumeAvailable: false, retryable: false });
+    }
     return makeReport(localTask);
   }
+
+  if (isLocallyCancelled(await refreshTask())) return finishCancellation();
 
   let providerTaskId = localTask.providerTaskId;
   let queryImmediately = Boolean(providerTaskId && localTask.resumeAvailable);
@@ -135,10 +120,7 @@ export async function runVolcanoVideoTask({
 
     const submissionStartedAt = new Date().toISOString();
     await patch({ status: "running", submissionStartedAt, warning: "" });
-    if (isLocallyCancelled(await refreshTask())) {
-      if (localTask.status === "cancel_requested") await patch({ status: "cancelled" });
-      return makeReport(localTask);
-    }
+    if (isLocallyCancelled(await refreshTask())) return finishCancellation();
 
     let submissionError;
     try {
@@ -203,7 +185,7 @@ export async function runVolcanoVideoTask({
 
   const submittedAt = Date.parse(localTask.submissionStartedAt || "");
   const startedAt = Number.isFinite(submittedAt) ? submittedAt : Date.now();
-  const maxRuntime = Math.max(0, Number(maxRuntimeMs) || 0);
+  const deadline = startedAt + Math.max(0, Number(maxRuntimeMs) || 0);
   const pollInterval = Math.max(0, Number(pollIntervalMs) || 0);
 
   async function finishRuntimeLimit() {
@@ -215,8 +197,12 @@ export async function runVolcanoVideoTask({
   async function applyProviderResponse(response, fallbackStatus) {
     const fields = providerFields(response, fallbackStatus);
     const status = volcanoVideoStatus(fields.providerStatus.toLowerCase());
-    const videoUrl = status === "done" ? videoUrlFrom(response) : "";
-    await patch({ ...fields, status: status === "done" ? "running" : status, ...(videoUrl ? { providerVideoUrl: videoUrl, resumeAvailable: true, retryable: false } : {}) });
+    const videoUrl = status === "done" ? volcanoVideoUrlFrom(response) : "";
+    await patch({
+      ...fields, status: status === "done" ? "running" : status, error: "",
+      resumeAvailable: Boolean(videoUrl), retryable: false,
+      ...(videoUrl ? { providerVideoUrl: videoUrl } : {}),
+    });
 
     if (status === "done") {
       if (!videoUrl) {
@@ -262,36 +248,42 @@ export async function runVolcanoVideoTask({
 
   let response = firstResponse;
   let fallbackStatus = firstResponseFallbackStatus;
+  let queryFailures = 0;
+  // A manual resume can refresh an expired URL after the polling deadline.
+  // Give that one query its retry budget without restarting the polling clock.
+  const lateResume = queryImmediately && Date.now() >= deadline;
   while (true) {
     if (response) {
-      if (isLocallyCancelled(await refreshTask())) {
-        if (localTask.status === "cancel_requested") await patch({ status: "cancelled" });
-        return makeReport(localTask);
-      }
+      if (isLocallyCancelled(await refreshTask())) return finishCancellation();
       const report = await applyProviderResponse(response, fallbackStatus);
       if (report) return report;
       response = null;
     }
 
-    if (!queryImmediately) {
-      const remainingMs = startedAt + maxRuntime - Date.now();
+    const queryDeadline = queryImmediately && lateResume ? Infinity : deadline;
+    if (!queryImmediately || queryFailures > 0) {
+      const remainingMs = queryDeadline - Date.now();
       if (remainingMs <= 0) return finishRuntimeLimit();
-      await wait(Math.min(pollInterval, remainingMs));
-      if (startedAt + maxRuntime - Date.now() <= 0) return finishRuntimeLimit();
+      const waitMs = queryFailures ? QUERY_RETRY_DELAYS[queryFailures - 1] : pollInterval;
+      await wait(Math.min(waitMs, remainingMs));
     }
-    queryImmediately = false;
-    if (isLocallyCancelled(await refreshTask())) {
-      if (localTask.status === "cancel_requested") await patch({ status: "cancelled" });
-      return makeReport(localTask);
-    }
+    if (isLocallyCancelled(await refreshTask())) return finishCancellation();
+    if (Date.now() >= queryDeadline) return finishRuntimeLimit();
 
     try {
-      response = await client.getTask(providerTaskId);
+      response = validateVolcanoVideoQuery(await client.getTask(providerTaskId), providerTaskId);
       fallbackStatus = "running";
+      queryImmediately = false;
+      queryFailures = 0;
     } catch (error) {
+      if (isLocallyCancelled(await refreshTask())) return finishCancellation();
+      if (isTransientQueryError(error) && queryFailures < QUERY_RETRY_DELAYS.length) {
+        queryFailures++;
+        continue;
+      }
       await patch({
         status: "error",
-        error: errorMessage(error, "Could not query the Seedance task."),
+        error: "上游任务查询中断。" + errorMessage(error, ""),
         warning: "可恢复查询现有上游任务，不会重新提交生成。",
         resumeAvailable: Boolean(providerTaskId),
         retryable: false,

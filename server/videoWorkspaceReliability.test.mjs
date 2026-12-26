@@ -389,6 +389,76 @@ browserTest("canvas history survives remount, excludes failed exports and ignore
   }
 });
 
+browserTest("canvas excludes expired media from preview, clip selection and export", async t => {
+  const expired = { id: "clip", input: { duration: 4, prompt: "旧成片" }, status: "done",
+    resultExpired: true, results: [{ url: "/stale.mp4" }] };
+  const page = await open(t, "canvas", { handle: path => {
+    if (path.endsWith("/tasks")) return { tasks: [expired, { ...expired, id: "other" }] };
+  } });
+  await chooseCanvas(page, "a");
+  await page.getByText("旧成片", { exact: true }).filter({ visible: true }).waitFor();
+  assert.equal(await page.locator(".video-canvas-clip video").count(), 0);
+  assert.match(await page.locator(".video-canvas-clip").innerText(), /已过期/);
+  assert.equal(await page.getByLabel("添加已完成片段").locator("option[value=other]").count(), 0);
+  assert.equal(await button(page, "合成并导出 MP4").isDisabled(), true);
+  assert.equal(await button(page, "移除").isEnabled(), true);
+});
+
+browserTest("canvas retries a transient export read without losing downloads or repeating the POST", async t => {
+  const page = await open(t, "canvas", { handle: path => {
+    if (path === canvases + "/a/exports") return { exports: [job] };
+  } });
+  await page.clock.install();
+  await chooseCanvas(page, "a");
+  await page.locator('a[href="/first.mp4"]').waitFor();
+  const next = { ...job, id: "next", createdAt: "2026-01-02T00:00:00Z", url: "/next.mp4" };
+  const methods = [];
+  await page.route("**/a/exports", route => {
+    methods.push(route.request().method());
+    if (route.request().method() === "POST") {
+      return route.fulfill({ json: { export: { ...next, url: undefined, status: "running" } } });
+    }
+    if (methods.length === 2) return route.fulfill({ status: 503, json: { message: "导出查询暂不可用" } });
+    return route.fulfill({ json: { exports: [next, job] } });
+  });
+  await button(page, "合成并导出 MP4").click();
+  await page.getByRole("alert").waitFor();
+  assert.equal(await button(page, "正在合成…").isDisabled(), true);
+  assert.equal(await page.locator('a[href="/first.mp4"]').count(), 1);
+  await page.clock.fastForward(10000);
+  await page.locator('a[href="/next.mp4"]').waitFor();
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert.deepEqual(methods, ["POST", "GET", "GET"]);
+});
+
+browserTest("canvas bounds failed export polls and keeps manual recovery for the existing job", async t => {
+  const page = await open(t, "canvas", { handle: path => {
+    if (path === canvases + "/a/exports") return { exports: [{ ...job, status: "queued", url: undefined }] };
+  } });
+  await page.clock.install();
+  await chooseCanvas(page, "a");
+  await button(page, "正在合成…").waitFor();
+  const methods = [];
+  let online = false;
+  await page.route("**/a/exports", route => {
+    methods.push(route.request().method());
+    return online ? route.fulfill({ json: { exports: [job] } }) : route.abort();
+  });
+  await page.clock.fastForward(2500);
+  await button(page, "刷新导出记录").waitFor();
+  for (let i = 0; i < 6; i++) {
+    await page.clock.fastForward(60000);
+    await settle(page);
+  }
+  assert.ok(methods.length > 1 && methods.length <= 5, JSON.stringify(methods));
+  assert.equal(await button(page, "正在合成…").isDisabled(), true);
+  online = true;
+  await button(page, "刷新导出记录").click();
+  await page.locator('a[href="/first.mp4"]').waitFor();
+  assert.ok(methods.every(method => method === "GET"));
+  assert.equal(await page.getByRole("alert").count(), 0);
+});
+
 browserTest("a queued export resumes after remount without posting a duplicate job", async t => {
   let pending = true, posts = 0;
   const page = await open(t, "canvas", { handle: (path, request) => {

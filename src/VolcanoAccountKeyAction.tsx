@@ -2,6 +2,7 @@ import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { KeyRound, X } from "lucide-react";
 import type { WorkbenchUser } from "./authApi";
+import { accountFetchJson } from "./lib/accountFetch";
 
 type Mode = "new" | "reuse" | "verify" | "unbind";
 const label = (user: WorkbenchUser) => user.volcanoAccountKeyProvider === "ark" ? "火山方舟" : "移动云 MoMA";
@@ -37,8 +38,8 @@ export function VolcanoAccountKeyAction({ user, users, refresh }: {
     if (saving || !window.confirm("请先核对上游记录与账单。确认该任务已人工核对并结束自动恢复？此操作不会重新提交或修改费用。")) return;
     setSaving(true);
     try {
-      const response = await fetch("/admin/users/"+encodeURIComponent(user.accountId)+"/volcano-submissions/"+encodeURIComponent(id)+"/review",{method:"POST"});
-      if (!response.ok) throw new Error((await response.json()).message);
+      const { response, body } = await accountFetchJson("/admin/users/"+encodeURIComponent(user.accountId)+"/volcano-submissions/"+encodeURIComponent(id)+"/review",{method:"POST"});
+      if (!response.ok) throw new Error(body.message);
       close();
       await refresh();
     } catch { setError("核对状态保存失败，请刷新后重试。"); }
@@ -53,11 +54,10 @@ export function VolcanoAccountKeyAction({ user, users, refresh }: {
     const action = mode === "new" ? { provider, apiKey: apiKey.trim() } : mode === "reuse" ? { bindingId } :
       mode === "verify" ? { verify: true } : { unbind: true };
     try {
-      const response = await fetch("/admin/users/" + encodeURIComponent(user.username) + "/volcano-api-key", {
+      const { response, body: result } = await accountFetchJson("/admin/users/" + encodeURIComponent(user.username) + "/volcano-api-key", {
         method: "PATCH", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...action, accountId: user.accountId, expectedBindingId: user.volcanoBindingId ?? null }),
       });
-      const result = await response.json();
       if (!response.ok) throw new Error(result.message || "操作未完成，请重试。");
       close();
       await refresh();

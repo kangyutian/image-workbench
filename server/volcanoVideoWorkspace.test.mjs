@@ -46,7 +46,9 @@ async function setup(t, options = {}) {
   const page = await browser.newPage({ serviceWorkers: "block" });
   page.setDefaultTimeout(3000);
   t.after(() => page.close());
+  if (options.clock) await page.clock.install();
   const posts = [], lookups = [], stages = [], errors = [];
+  const uploadOffsets = new Map();
   const actions = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
@@ -61,6 +63,7 @@ async function setup(t, options = {}) {
     const reply = (json, status = 200) => route.fulfill({ status, json });
     if (path === "/") return route.fulfill({ contentType: "text/html", body: '<meta charset="utf-8"><main></main><script src="/client.js"></script>' });
     if (path === "/client.js") return route.fulfill({ contentType: "text/javascript", body: bundle });
+    if (path.endsWith("/capabilities") && options.failCapabilities) return reply({ message: "配置暂不可用" }, 503);
     if (path.endsWith("/capabilities")) return reply({ capabilities: {
       configured: true, models: [model], provider: "cme", ratios: ["9:16", "16:9"], ...options.capabilities,
     } });
@@ -73,6 +76,7 @@ async function setup(t, options = {}) {
     if (path.endsWith("/canvases")) return reply({ canvases: [] });
     if (path.endsWith("/tasks") && req.method() === "GET") {
       options.historyAccounts?.push(req.headers()["x-workbench-account"]);
+      if (options.failHistory) return reply({ message: "历史服务中断" }, 503);
       return reply({ tasks: options.tasks || [] });
     }
     if (path.endsWith("/reconcile") || path.endsWith("/retry")) {
@@ -82,12 +86,17 @@ async function setup(t, options = {}) {
     }
     if (path.includes("/volcano-video/uploads/")) {
       const headers = req.headers();
+      if (!headers["x-workbench-account"]) return reply({}, 400);
+      const key = headers["x-workbench-account"] + path;
+      const offset = uploadOffsets.get(key) ?? 0;
+      if (req.method() === "GET") return reply({ next: offset });
       const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(headers["content-range"]);
-      if (req.method() !== "PUT" || !range || !headers["x-workbench-account"]) return reply({}, 400);
+      if (req.method() !== "PUT" || !range || Number(range[1]) !== offset) return reply({}, 400);
       const [next, size] = [Number(range[2])+1, Number(range[3])];
       stages.push([path, headers["content-range"]]);
       if (options.dropPart === stages.length) return route.abort();
       if (options.failStage === stages.length) return reply({ message: "暂存失败" }, 400);
+      uploadOffsets.set(key, next);
       if (next < size) return reply({ next });
       if (headers["content-type"] === "video/mp4") return reply({ next, asset:{...assets[1],size} });
       const media = { fileName:new URL(req.url()).searchParams.get("name"), mimeType:headers["content-type"], size };
@@ -120,6 +129,168 @@ const moMaCapabilities = {
   estimatePricing: videoEstimatePricing({ role: "admin" }, "cme", CME_VIDEO_MODELS, "3650"),
 };
 const flashId = "doubao-seedance-2.5-flash";
+
+async function settleHistory(page, response) {
+  await (await response).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+// Hold only the first history read. Submissions and later reads still hit the normal fixture.
+async function holdHistory(page, tasks) {
+  const gate = Promise.withResolvers();
+  let reads = 0;
+  await page.route("**/volcano-video/tasks", async route => {
+    if (route.request().method() !== "GET" || ++reads > 1) return route.fallback();
+    await gate.promise;
+    return route.fulfill({ json: { tasks } });
+  });
+  return {
+    started: page.waitForRequest(req => req.method() === "GET" && req.url().endsWith("/tasks")),
+    reads: () => reads,
+    async release() {
+      const response = page.waitForResponse(r => r.request().method() === "GET" && r.url().endsWith("/tasks"));
+      gate.resolve();
+      await settleHistory(page, response);
+    },
+  };
+}
+
+browserTest("late history cannot erase an accepted task or stop its next poll", async t => {
+  const options = { clock: true };
+  const { page, button, prompt, posts } = await setup(t, options);
+  await page.getByText("还没有官方视频任务").waitFor();
+  const stale = await holdHistory(page, []);
+  await button("刷新任务").click();
+  await stale.started;
+  await prompt.fill("新任务");
+  await button("开始生成").click();
+  await page.locator(".status-queued").waitFor();
+  await stale.release();
+  assert.deepEqual(await page.locator(".volcano-video-task-prompt").allTextContents(), ["新任务"]);
+  options.tasks = [{ ...task, status: "running", input: JSON.parse(posts[0]) }];
+  await page.clock.fastForward(5100);
+  await page.locator(".status-running").waitFor();
+  assert.equal(posts.length, 1);
+});
+
+browserTest("late poll cannot undo cancellation even when the response lacks updatedAt", async t => {
+  const queued = { ...task, updatedAt: "2026-01-02T00:01:00Z" };
+  const { page, button } = await setup(t, { clock: true, tasks: [queued] });
+  await button("取消").waitFor();
+  await page.route("**/tasks/task-1/cancel", route => route.fulfill({ json: { task: { ...task, status: "cancelled" } } }));
+  const stale = await holdHistory(page, [{ ...queued, status: "running" }, { ...task, id: "other", status: "done" }]);
+  await page.clock.fastForward(5100);
+  await stale.started;
+  await button("取消").click();
+  await page.locator(".status-cancelled").waitFor();
+  await stale.release();
+  assert.deepEqual(await page.locator(".status-pill").allTextContents(), ["已取消", "已完成"]);
+  await page.clock.fastForward(10000);
+  assert.equal(stale.reads(), 1);
+});
+
+browserTest("history merges per task without rolling back a newer result", async t => {
+  const options = { tasks: [{ ...task, status: "done", updatedAt: "2026-01-03T00:00:00Z" }] };
+  const { page, button } = await setup(t, options);
+  await page.locator(".status-done").waitFor();
+  options.tasks = [{ ...task, status: "done", updatedAt: "2026-01-02T00:01:00Z", warning: "旧状态" },
+    { ...task, id: "other", status: "running" }];
+  await button("刷新任务").click();
+  await page.locator(".status-running").waitFor();
+  assert.equal(await page.locator(".status-done").count(), 1);
+  assert.equal(await page.getByText("旧状态").count(), 0);
+  assert.equal(await page.locator(".volcano-video-task").count(), 2);
+});
+
+browserTest("slow history reads never overlap on mount, polling or manual refresh", async t => {
+  const historyAccounts = [];
+  const { page, button } = await setup(t, { clock: true, tasks: [task], historyAccounts });
+  await page.locator(".status-queued").waitFor();
+  assert.deepEqual(historyAccounts, ["account-A"]);
+  const slow = await holdHistory(page, [{ ...task, status: "done" }]);
+  await page.clock.fastForward(5100);
+  await slow.started;
+  await page.clock.fastForward(5100);
+  await button("刷新任务").click();
+  await slow.release();
+  assert.equal(slow.reads(), 1);
+  assert.equal(await page.locator(".status-done").count(), 1);
+});
+
+browserTest("failed history polling reports the interruption and clears it on recovery", async t => {
+  const options = { tasks: [task], clock: true };
+  const { page, posts } = await setup(t, options);
+  await page.locator(".status-queued").waitFor();
+  options.failHistory = true;
+  const failed = page.waitForResponse("**/volcano-video/tasks");
+  await page.clock.fastForward(5100);
+  await settleHistory(page, failed);
+  assert.match((await page.getByRole("alert").allTextContents()).join(""), /历史服务中断/);
+  assert.equal(await page.locator(".status-queued").count(), 1);
+  options.failHistory = false;
+  options.tasks = [{ ...task, status: "done" }];
+  await page.clock.fastForward(15000);
+  await page.locator(".status-done").waitFor();
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert.equal(posts.length, 0);
+});
+
+browserTest("missing capabilities leave history available and can be retried without losing the draft", async t => {
+  const options = { failCapabilities: true, tasks: [{ ...task, status: "done" }] };
+  const { page, button, prompt } = await setup(t, options);
+  await page.getByText(/配置暂不可用/).waitFor();
+  await prompt.fill("编辑中");
+  await page.locator(".status-done").waitFor();
+  assert.equal(await button("开始生成").isDisabled(), true);
+  options.failCapabilities = false;
+  await button("重试加载").click();
+  await page.getByText(/配置暂不可用/).waitFor({ state: "detached" });
+  assert.equal(await prompt.inputValue(), "编辑中");
+  assert.equal(await button("开始生成").isEnabled(), true);
+});
+
+browserTest("task refresh also recovers missing capabilities", async t => {
+  const options = { failCapabilities: true };
+  const { page, button, prompt } = await setup(t, options);
+  await page.getByText(/配置暂不可用/).waitFor();
+  await prompt.fill("保留草稿");
+  options.failCapabilities = false;
+  options.tasks = [{ ...task, status: "done" }];
+  await button("刷新任务").click();
+  await page.locator(".status-done").waitFor();
+  await page.getByText(/配置暂不可用/).waitFor({ state: "detached" });
+  assert.equal(await button("开始生成").isEnabled(), true);
+  assert.equal(await prompt.inputValue(), "保留草稿");
+});
+
+browserTest("missing history does not disable generation and can be refreshed independently", async t => {
+  const options = { failHistory: true };
+  const { page, button, prompt } = await setup(t, options);
+  await page.getByText(/历史服务中断/).waitFor();
+  await prompt.fill("继续编辑");
+  await page.getByText(/当前服务：移动云/).waitFor();
+  assert.equal(await button("开始生成").isEnabled(), true);
+  options.failHistory = false;
+  await button("刷新任务").click();
+  await page.getByText("还没有官方视频任务").waitFor();
+  assert.equal(await page.getByRole("alert").count(), 0);
+  assert.equal(await prompt.inputValue(), "继续编辑");
+});
+
+browserTest("expired results keep usage but expose no poster, playback or download even with a URL", async t => {
+  const expired = { ...task, status: "done", resultExpired: true, providerUsage: { completion_tokens: 123 } };
+  const { page, button } = await setup(t, { tasks: [
+    { ...expired, results: [{ url: "/workbench/volcano-video/tasks/task-1/media" }] },
+    { ...expired, id: "cleared" },
+  ] });
+  const rows = page.locator(".volcano-video-task");
+  await rows.first().waitFor();
+  assert.equal(await rows.locator("img,video,a[download]").count(), 0);
+  assert.equal(await button("播放我的成片").count(), 0);
+  assert.equal(await button("下载视频").count(), 0);
+  assert.equal(await rows.getByText(/已过期/).count(), 2);
+  assert.equal(await rows.getByText(/123 tokens/).count(), 2);
+});
 
 browserTest("MoMA switches 1080p to Flash at 720p and keeps each queued model and price separate", async t => {
   const { page, prompt, button, posts } = await setup(t, { costs: true, capabilities: moMaCapabilities });
@@ -449,12 +620,17 @@ browserTest("a failed pre-POST write leaves the unsent editor editable with a vi
   assert.equal(await button("核对提交状态").count(), 0);
 });
 
-browserTest("a reference video retry keeps the same range and does not submit a generation", async t => {
+browserTest("a reference video retry checks the offset and reduces the range without submitting a generation", async t => {
   const { page, stages, posts } = await setup(t, {dropPart:2});
+  const status = page.waitForResponse(r => r.request().method() === "GET" && r.url().includes("/volcano-video/uploads/"));
   await page.locator('input[accept^="video/mp4"]').setInputFiles({name:"upload.mp4",mimeType:"video/mp4",buffer:Buffer.alloc(800*1024)});
   await page.getByText(/正在续传/).waitFor();
+  const receipt = await status;
+  assert.equal(new URL(receipt.url()).pathname, stages[1][0]);
+  assert.deepEqual(await receipt.json(), { next: 262144 });
   await page.getByText("参考视频（1/3）").waitFor();
-  assert.deepEqual(stages[1], stages[2]);
+  assert.equal(stages[1][0], stages[2][0]);
+  assert.equal(stages[2][1], "bytes 262144-524287/819200");
   assert.equal(posts.length,0);
 });
 

@@ -387,7 +387,10 @@ export default function AuthenticatedApp() {
   if (!user) return <LoginScreen notice={notice} onSignedIn={fresh=>{
     setNotice("");setUser(fresh);notifySessionChange();
   }} />;
-  async function logout() { await signOut(); setUser(null); setView("workbench"); setHelp(null); notifySessionChange(); }
+  async function logout() {
+    if (!await signOut()) return;
+    setUser(null); setView("workbench"); setHelp(null); notifySessionChange();
+  }
   const showCosts=(view==="costs" || view==="personal") && canSeeCosts(user);
   return <div className="protected-shell"><aside className="app-sidebar"><div className="brand"><span className="brand-mark"><Image size={22} /></span><span>image ai -- ice</span></div><nav><button className={view === "workbench" ? "active" : ""} onClick={() => setView("workbench")}><Image size={19} />工作台</button>
       {canSeeCosts(user) && <button className={showCosts ? "active" : ""} onClick={()=>setView("costs")}><Wallet size={19}/>火山费用</button>}

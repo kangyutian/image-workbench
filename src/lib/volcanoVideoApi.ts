@@ -30,6 +30,7 @@ export interface VolcanoVideoTask {
   updatedAt?: string;
   input: VolcanoVideoInput;
   results: Array<{ url: string }>;
+  resultExpired?: boolean;
   error: string;
   providerStatus?: string;
   estimatedMicroCny?: number;

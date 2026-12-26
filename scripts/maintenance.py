@@ -24,6 +24,37 @@ def database(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
 
 
+def job_health(conn):
+    # Aggregate only. No prompts, account details, filenames or signed URLs in logs.
+    uncertain = conn.execute("""
+        SELECT count(*) FROM records WHERE collection='tasks.json'
+        AND json_extract(payload,'$.submissionUncertain') = 1
+        AND coalesce(json_extract(payload,'$.reviewClosedAt'), '') = ''""").fetchone()[0]
+    stale_by_stage = dict(conn.execute("""
+        WITH active AS (
+            SELECT CASE WHEN collection='canvas-exports.json' THEN 'canvas'
+                        WHEN json_extract(payload,'$.status') != 'running' THEN json_extract(payload,'$.status')
+                        WHEN json_extract(payload,'$.kind') = 'video' THEN 'video' ELSE 'image' END stage,
+                   (julianday('now') - julianday(coalesce(json_extract(payload,'$.updatedAt'),
+                                                         json_extract(payload,'$.createdAt')))) * 1440 minutes
+            FROM records WHERE collection IN ('tasks.json','canvas-exports.json')
+            AND json_extract(payload,'$.status') IN ('running','queued','cancel_requested')
+        )
+        SELECT stage, count(*) FROM active
+        WHERE minutes > CASE stage WHEN 'video' THEN 120 WHEN 'image' THEN 60
+                                   WHEN 'cancel_requested' THEN 15 ELSE 30 END GROUP BY stage"""))
+    paid, succeeded = conn.execute("""
+        SELECT count(*) FILTER (WHERE json_extract(payload,'$.amountUsd') > 0),
+               count(*) FILTER (WHERE json_extract(payload,'$.providerSucceeded') = 1)
+        FROM records WHERE collection='usage'
+        AND json_extract(payload,'$.status') IN ('error','cancelled')
+        AND json_extract(payload,'$.resultCount') = 0
+        AND julianday(json_extract(payload,'$.createdAt')) BETWEEN julianday('now','-1 day') AND julianday('now')
+        """).fetchone()
+    return {"uncertain": uncertain, "stale": sum(stale_by_stage.values()), "staleByStage": stale_by_stage,
+            "paidWithoutResult24h": paid, "providerSuccessWithoutResult24h": succeeded}
+
+
 def check(data):
     with closing(database(data / DB)) as conn:
         if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -38,17 +69,12 @@ def check(data):
         pending = conn.execute("""
             SELECT count(*) FROM records WHERE collection='usage' AND
             json_extract(payload,'$.billingSync.status') IN ('failed','unresolved')""").fetchone()[0]
-        uncertain = conn.execute("""
-            SELECT count(*) FROM records WHERE collection='tasks.json'
-            AND json_extract(payload,'$.submissionUncertain') = 1""").fetchone()[0]
-        stale = conn.execute("""
-            SELECT count(*) FROM records WHERE collection='tasks.json'
-            AND json_extract(payload,'$.status') IN ('running','queued','cancel_requested')
-            AND julianday('now')-julianday(json_extract(payload,'$.updatedAt'))>2""").fetchone()[0]
-        print(json.dumps({"records": groups, "tasks": statuses, "billingReview": pending,
-                          "uncertain": uncertain, "stale": stale}))
-        if stale:
+        health = job_health(conn)
+        print(json.dumps({"records": groups, "tasks": statuses, "billingReview": pending, **health}))
+        if health["stale"]:
             print("WARNING stale jobs require review")
+        if health["paidWithoutResult24h"] or health["providerSuccessWithoutResult24h"]:
+            print("WARNING check delivery of paid or provider-completed tasks")
     for path in data.glob("*.json"):
         json.loads(path.read_text(encoding="utf-8"))
     users = json.loads((data/"users.json").read_text(encoding="utf-8"))["users"]
