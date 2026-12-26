@@ -31,8 +31,21 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run tests
-        run: npm test
+      - name: Test maintenance checks
+        run: python3 -B scripts/test_maintenance.py
+
+      - name: Run all tests including offline browser checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/ui" --no-save --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          export NODE_PATH="$RUNNER_TEMP/ui/node_modules"
+          VOLCANO_TEST_BROWSER="$(command -v google-chrome)"
+          test -x "$VOLCANO_TEST_BROWSER"
+          export VOLCANO_TEST_BROWSER
+          node --test --test-concurrency=2 --test-reporter=tap server/*.test.mjs | tee "$RUNNER_TEMP/workbench.tap"
+          grep -Eq '^# skipped 0$' "$RUNNER_TEMP/workbench.tap"
+          grep -Eq '^# pass [1-9][0-9]*$' "$RUNNER_TEMP/workbench.tap"
 
       - name: Run production build
         run: npm run build
