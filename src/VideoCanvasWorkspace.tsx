@@ -142,8 +142,9 @@ function CanvasExports({ canvasId, disabled, summary, downloadButton, visible }:
       {visible && <video src={completed[0].url} controls controlsList="nodownload" playsInline preload="none" />}
       <div className="video-canvas-downloads">
         <strong>最近导出</strong>
-        {completed.map(job => job.url && downloadButton(job.id, job.url,
-          "下载成片 · " + new Date(job.createdAt).toLocaleString("zh-CN"), canvasId))}
+        {completed.map(job => job.url && downloadButton(job.id, job.url, {
+          label: "下载成片 · " + new Date(job.createdAt).toLocaleString("zh-CN"), canvasId,
+        }))}
       </div>
     </section>}
   </>;

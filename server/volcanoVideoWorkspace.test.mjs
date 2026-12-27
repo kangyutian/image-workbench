@@ -239,6 +239,66 @@ browserTest("failed history polling reports the interruption and clears it on re
   assert.equal(posts.length, 0);
 });
 
+browserTest("undated history rows do not hide other results or crash the workbench", async t => {
+  const {page} = await setup(t,{tasks:[
+    {...task,createdAt:undefined,status:"done"},
+    {...task,id:"newer",status:"done"},
+  ]});
+  await page.locator(".volcano-video-task").nth(1).waitFor();
+  assert.equal(await page.locator(".volcano-video-task time").count(),1);
+});
+
+browserTest("a truncated history response keeps existing results until a valid refresh", async t => {
+  const {page,button} = await setup(t,{tasks:[{...task,status:"done"}]});
+  await page.locator(".status-done").waitFor();
+  await page.route("**/volcano-video/tasks", route => route.fulfill({
+    contentType:"application/json",body:'{"tasks":[',
+  }), { times:1 });
+  const failed = page.waitForResponse("**/volcano-video/tasks");
+  await button("刷新任务").click();
+  await settleHistory(page, failed);
+  assert.equal(await page.locator(".status-done").count(),1);
+  await page.locator("#my-videos").getByRole("alert").waitFor();
+  await button("刷新任务").click();
+  await page.locator("#my-videos").getByRole("alert").waitFor({state:"detached"});
+});
+
+browserTest("a hung task refresh releases the next poll without duplicating generation", async t => {
+  const options = {clock:true,tasks:[task]};
+  const {page,button,posts} = await setup(t,options);
+  await page.locator(".status-queued").waitFor();
+  const blocked = Promise.withResolvers();
+  await page.route("**/volcano-video/tasks", route => blocked.resolve(route), {times:1});
+  await button("刷新任务").click();
+  await blocked.promise;
+  await page.clock.fastForward(61000);
+  await page.locator("#my-videos").getByRole("alert").waitFor();
+  assert.equal(await page.locator(".status-queued").count(),1);
+  options.tasks = [{...task,status:"done"}];
+  await page.clock.fastForward(16000);
+  await page.locator(".status-done").waitFor();
+  assert.equal(posts.length,0);
+});
+
+browserTest("a phone shows the main download without having to scroll past the script or filenames", async t => {
+  const {page,button} = await setup(t, {capabilities:{teamGallery:true}, tasks:[{
+    ...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}],
+    input:{...settings,prompt:"动作和运镜\n".repeat(20),referenceImages:[{fileName:"商品正面".repeat(25)+".png"}]},
+  }]});
+  await page.addStyleTag({path:"src/styles.css"});
+  await page.setViewportSize({width:390,height:720});
+  await button("高速下载").waitFor();
+  await page.locator("#my-videos").evaluate(el => el.scrollIntoView());
+  assert.equal(await button("高速下载").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight),true);
+});
+
+browserTest("recovery under the error filter shows the accepted result instead of an empty list", async t => {
+  const {page,button} = await setup(t, {tasks:[{...task,status:"error",resumeAvailable:true}]});
+  await page.getByLabel("筛选任务状态").selectOption("error");
+  await button("恢复结果").click();
+  await page.locator("#my-videos .status-queued").waitFor();
+});
+
 browserTest("missing capabilities leave history available and can be retried without losing the draft", async t => {
   const options = { failCapabilities: true, tasks: [{ ...task, status: "done" }] };
   const { page, button, prompt } = await setup(t, options);
@@ -434,6 +494,129 @@ browserTest("personal history loads covers only, retries a failed range and save
   await button("视频生成").click();
   await play.waitFor();
   assert.equal(await page.locator(".my-video-preview video").count(),0);
+});
+
+browserTest("slow fast-link handoff cannot trigger a second save when the owner selects backup", async t => {
+  const waiting = Promise.withResolvers();
+  const {page, button} = await setup(t, {
+    tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    link: route => waiting.resolve(route),
+    result: route => route.abort(),
+  });
+  await page.evaluate(() => {
+    window.saves = [];
+    document.addEventListener("click", e => {
+      if (e.target.tagName === "A") { e.preventDefault(); window.saves.push(e.target.href); }
+    });
+  });
+  await button("高速下载").click();
+  const link = await waiting.promise;
+  const started = page.waitForRequest(req => req.url().includes("/media?download"));
+  await button("备用下载").click();
+  await started;
+  await link.fulfill({json:{source:"workbench", expiresAt:Date.now()+600000, url:"/workbench/volcano-video/downloads/task-1?ticket=fixture"}});
+  await button("高速下载").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.saves), []);
+  assert.equal(await button("高速下载").isDisabled(), true);
+  await button("暂停下载").click();
+  await button("继续下载").waitFor();
+  assert.equal(await button("高速下载").isEnabled(), true);
+});
+
+browserTest("manual copy removes an expired ticket and lets the owner request a fresh one", async t => {
+  let issue = 0;
+  const {page, button} = await setup(t, {
+    clock:true, tasks:[{...task,status:"done",results:[{url:"/workbench/volcano-video/tasks/task-1/media"}]}],
+    link:async route => {
+      const now = await route.request().frame().evaluate(() => Date.now());
+      return route.fulfill({json:{source:"workbench", expiresAt:now+60000,
+        url:"/workbench/volcano-video/downloads/task-1?ticket=" + (++issue)}});
+    },
+  });
+  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:undefined}));
+  const link = page.getByLabel("临时下载链接");
+  await button("复制链接").click();
+  assert.match(await link.inputValue(), /ticket=1$/);
+  await page.clock.fastForward(90000);
+  await link.waitFor({state:"detached"});
+  await page.getByText(/链接已过期/).waitFor();
+  await button("复制链接").click();
+  assert.match(await link.inputValue(), /ticket=2$/);
+});
+
+browserTest("a submitted video is immediately visible after filtering to completed tasks", async t => {
+  const { page, button, prompt, posts } = await setup(t, {tasks:[{...task,id:"prior",status:"done"}]});
+  await page.getByLabel("筛选任务状态").selectOption("done");
+  await prompt.fill("新提交的任务");
+  await button("开始生成").click();
+  await page.locator("#my-videos").getByText("新提交的任务",{exact:true}).waitFor();
+  await page.locator("#my-videos .status-queued").waitFor();
+  assert.equal(posts.length,1);
+});
+
+browserTest("my videos search combines prompt, filename or task ID with status and clears on new submissions", async t => {
+  const {page,button,prompt} = await setup(t, {tasks:[
+    {...task, id:"ABC-11", status:"done", input:{...settings,prompt:"清晨街景",referenceImages:[{fileName:"Summer.png"}]}},
+    {...task, id:"def-22", status:"error",input:{...settings,prompt:"室内街景",references:[{type:"video",fileName:"冬天.mp4"}]}},
+  ]});
+  const search = page.getByRole("searchbox", {name:"搜索我的任务"});
+  const rows = page.locator(".volcano-video-task-prompt");
+  await search.fill("  suMMER  ");
+  assert.deepEqual(await rows.allTextContents(), ["清晨街景"]);
+  await search.fill("冬天");
+  assert.deepEqual(await rows.allTextContents(), ["室内街景"]);
+  await search.fill("abc-11");
+  assert.deepEqual(await rows.allTextContents(), ["清晨街景"]);
+  await page.getByLabel("筛选任务状态").selectOption("error");
+  assert.equal(await rows.count(), 0);
+  await button("清除筛选").click();
+  assert.equal(await rows.count(), 2);
+  await search.fill("室内");
+  assert.deepEqual(await rows.allTextContents(), ["室内街景"]);
+  await prompt.fill("新片");
+  await button("开始生成").click();
+  await page.locator("#my-videos .status-queued").waitFor();
+  assert.equal(await search.inputValue(), "");
+});
+
+browserTest("narrow screens keep long scripts compact and expandable without hiding failures or short prompts", async t => {
+  const script = "白色T恤，清晨阳光。\n".repeat(20) + "最后一镜";
+  const { page, button } = await setup(t,{tasks:[
+    {...task, status:"error",error:"上游服务暂不可用",input:{...settings,prompt:script}},
+    {...task, id:"brief",status:"done"},
+  ]});
+  await page.addStyleTag({path:"src/styles.css"});
+  await page.setViewportSize({width:390,height:760});
+  const line = page.locator(".volcano-video-task-prompt").first();
+  await line.waitFor();
+  const contained = () => line.evaluate(el => el.scrollHeight > el.clientHeight);
+  assert.equal(await contained(),true);
+  assert.equal(await page.locator(".volcano-video-task-error").isVisible(),true);
+  await button("展开提示词").click();
+  assert.equal(await contained(),false);
+  assert.equal(await line.textContent(),script);
+  await button("收起提示词").click();
+  assert.equal(await contained(),true);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+});
+
+browserTest("restoring another video cannot unlock a pending recovery and failures stay beside their video", async t => {
+  const recoverable = {...task,status:"error",resumeAvailable:true};
+  const {page,button} = await setup(t, {tasks:[recoverable,{...recoverable,id:"task-2"}]});
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  await page.route("**/tasks/task-1/retry", route => first.resolve(route));
+  await page.route("**/tasks/task-2/retry", route => second.resolve(route));
+  const rows = page.locator(".volcano-video-task");
+  await button("恢复结果").first().click();
+  const start = await first.promise;
+  await rows.nth(1).getByRole("button",{name:"恢复结果"}).click();
+  const next = await second.promise;
+  assert.equal(await rows.first().getByRole("button").first().isDisabled(),true);
+  await next.fulfill({status:409,json:{message:"该成片正在恢复"}});
+  await rows.nth(1).getByText("该成片正在恢复").waitFor();
+  assert.equal(await rows.first().getByRole("button").first().isDisabled(),true);
+  await start.fulfill({json:{task}});
+  await rows.first().getByText("排队中",{exact:true}).waitFor();
 });
 
 browserTest("only an explicit owner action requests a link, and copy keeps the real expiry", async t => {

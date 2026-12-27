@@ -1,6 +1,6 @@
 import { FormEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowDown, ImagePlus, Loader2, Play, RefreshCw, Video, X } from "lucide-react";
-import { PersonalVideoDownloads, useVideoDownloads } from "./VolcanoVideoDownload";
+import { AlertTriangle, ArrowDown, ChevronDown, ImagePlus, Loader2, Play, RefreshCw, Search, Video, X } from "lucide-react";
+import { useVideoDownloads } from "./VolcanoVideoDownload";
 import { listVideoReferences, type LibraryAsset } from "./lib/assetApi";
 import { InterruptedUpload, uploadVideoFile, type UploadProgress } from "./lib/videoUploads";
 import { formatVideoCost, PersonalCosts } from "./VolcanoCosts";
@@ -136,6 +136,35 @@ function isActiveTask(task: VolcanoVideoTask) {
   return task.status === "queued" || task.status === "running";
 }
 
+function matchesTask(task: VolcanoVideoTask, query: string) {
+  if (!query) return true;
+  const input = task.input;
+  const matches = (value?: string) => value?.toLowerCase().includes(query);
+  return matches(task.id) || matches(input.prompt) || matches(input.firstFrameImage?.fileName)
+    || input.referenceImages?.some(image => matches(image.fileName))
+    || input.references?.some(reference => matches(reference.fileName));
+}
+
+function TaskPrompt({ text }: { text: string }) {
+  const paragraph = useRef<HTMLParagraphElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const el = paragraph.current;
+    if (!el || expanded) return;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, expanded]);
+  return <>
+    <p ref={paragraph} className="volcano-video-task-prompt" data-expanded={expanded}>{text}</p>
+    {(expanded || clipped) && <button type="button" className="video-prompt-toggle" aria-expanded={expanded}
+      onClick={() => setExpanded(!expanded)}>{expanded ? "收起提示词" : "展开提示词"}<ChevronDown size={15}/></button>}
+  </>;
+}
+
 function latestTask(current: VolcanoVideoTask, next: VolcanoVideoTask) {
   // Creation time cannot date a later acknowledgement that omits updatedAt.
   const change = next.updatedAt && current.updatedAt ? Date.parse(next.updatedAt) - Date.parse(current.updatedAt) : 0;
@@ -192,10 +221,13 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   const [history, setHistory] = useState({ loading: true, failures: 0, error: "" });
   const historyRequest = useRef<Set<string> | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [busyTaskId, setBusyTaskId] = useState("");
-  const [checkResult, setCheckResult] = useState<{ id: string; message: string; failed?: boolean } | null>(null);
+  const [busyTemplate, setBusyTemplate] = useState(false);
+  const [taskFeedback, setTaskFeedback] = useState<Record<string, {
+    pending?: boolean; failed?: boolean; message?: string;
+  }>>({});
   const [error, setError] = useState("");
   const [historyFilter, setHistoryFilter] = useState<"all" | "active" | "done" | "error" | "uncertain">("all");
+  const [historyQuery, setHistoryQuery] = useState("");
   const [hasLoadedTasks, setHasLoadedTasks] = useState(false);
   const [assetChoices, setAssetChoices] = useState<LibraryAsset[]>([]);
   const [assetError, setAssetError] = useState("");
@@ -217,7 +249,14 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
 
   const activeTaskCount = tasks.filter(isActiveTask).length;
   const activeTasks = activeTaskCount > 0;
+  const query = historyQuery.trim().toLowerCase();
+  const filtering = !!query || historyFilter !== "all";
+  function clearHistoryFilters() {
+    setHistoryFilter("all");
+    setHistoryQuery("");
+  }
   const visibleTasks = tasks.filter(task => {
+    if (!matchesTask(task, query)) return false;
     if (historyFilter === "all") return true;
     if (historyFilter === "active") return isActiveTask(task);
     if (task.submissionUncertain && !task.reviewClosedAt) return historyFilter === "uncertain";
@@ -416,11 +455,15 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
   async function saveTemplate(task: VolcanoVideoTask) {
     const name = window.prompt("请输入样片模板名称", "视频样片");
     if (name === null) return;
-    if (!name.trim()) { setError("请填写样片名称。"); return; }
-    setBusyTaskId(task.id); setError("");
-    try { const item = await saveVideoTemplate(task.id, name.trim()); setTemplates(current => [item, ...current]); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "保存样片失败。"); }
-    finally { setBusyTaskId(""); }
+    if (!name.trim()) {
+      setTaskFeedback(prev => ({ ...prev, [task.id]: { failed: true, message: "请填写样片名称。" } }));
+      return;
+    }
+    await runTaskAction(task.id, "正在保存样片…", "保存样片失败。", async () => {
+      const item = await saveVideoTemplate(task.id, name.trim());
+      setTemplates(current => [item, ...current]);
+      return "已保存为样片「" + item.name + "」。";
+    });
   }
 
   async function applyTemplate(template: VideoTemplate) {
@@ -439,12 +482,12 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
 
   async function changeTemplate(template: VideoTemplate, remove: boolean) {
     if (remove && !window.confirm(`删除样片“${template.name}”？`)) return;
-    setBusyTaskId(template.id); setError("");
+    setBusyTemplate(true); setError("");
     try {
       if (remove) { await deleteVideoTemplate(template.id); setTemplates(current => current.filter(item => item.id !== template.id)); }
       else { const updated = await updateVideoTemplate(template.id, { shared: !template.shared }); setTemplates(current => current.map(item => item.id === updated.id ? updated : item)); }
     } catch (cause) { setError(cause instanceof Error ? cause.message : "更新样片失败。"); }
-    finally { setBusyTaskId(""); }
+    finally { setBusyTemplate(false); }
   }
 
   function validationError(draft: VideoDraft) {
@@ -516,6 +559,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
         if (storageFailed || !active()) break;
         if (!task) continue;
         acceptTask(task);
+        clearHistoryFilters();
         const saved = await update(previous => previous.editor.id === draft.id
           ? { ...previous, editor: newVideoDraft(draft) }
           : { ...previous, drafts: previous.drafts.filter(item => item.id !== draft.id) });
@@ -601,44 +645,41 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
     });
   }
 
-  async function cancel(task: VolcanoVideoTask) {
-    setBusyTaskId(task.id);
-    setError("");
+  async function runTaskAction(id: string, progress: string, failure: string, action: () => Promise<string | void>) {
+    if (taskFeedback[id]?.pending) return;
+    setTaskFeedback(prev => ({ ...prev, [id]: { pending: true, message: progress } }));
     try {
-      acceptTask(await cancelVolcanoVideoTask(task.id));
+      const message = await action();
+      setTaskFeedback(prev => ({ ...prev, [id]: { message: message || "" } }));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法取消视频任务。");
-    } finally {
-      setBusyTaskId("");
+      const message = cause instanceof VolcanoVideoRequestError ? cause.message : failure;
+      setTaskFeedback(prev => ({ ...prev, [id]: { failed: true, message } }));
     }
   }
 
-  async function reconcile(id: string) {
-    setBusyTaskId(id);
-    setCheckResult(null);
-    try {
+  function cancel(task: VolcanoVideoTask) {
+    return runTaskAction(task.id, "正在取消…", "无法确认取消结果，请刷新任务。", async () => {
+      acceptTask(await cancelVolcanoVideoTask(task.id));
+    });
+  }
+
+  function reconcile(id: string) {
+    return runTaskAction(id, "正在核对上游状态…", "暂时无法核对上游状态，请检查网络后再试。", async () => {
       const result = await reconcileVolcanoVideoTask(id);
       acceptTask(result.task);
-      setCheckResult({ id, message: result.message });
-    } catch (cause) {
-      const message = cause instanceof VolcanoVideoRequestError ? cause.message : "暂时无法核对上游状态，请检查网络后再试。";
-      setCheckResult({ id, message, failed: true });
-    } finally {
-      setBusyTaskId("");
-    }
+      if (historyFilter === "uncertain" && !result.task.submissionUncertain) clearHistoryFilters();
+      return result.message;
+    });
   }
 
-  async function retry(task: VolcanoVideoTask) {
+  function retry(task: VolcanoVideoTask) {
     if (!canRetryOrResume(task)) return;
-    setBusyTaskId(task.id);
-    setError("");
-    try {
-      acceptTask(await retryVolcanoVideoTask(task.id, draftScope));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法重试视频任务。");
-    } finally {
-      setBusyTaskId("");
-    }
+    const progress = task.resumeAvailable ? "正在恢复成片…" : "正在提交重试…";
+    return runTaskAction(task.id, progress, "请求结果未确认，请先刷新任务，避免重复提交。", async () => {
+      const result = await retryVolcanoVideoTask(task.id, draftScope);
+      acceptTask(result);
+      if (historyFilter === "error" || !matchesTask(result, query)) clearHistoryFilters();
+    });
   }
 
   return <section className="volcano-video-workspace">
@@ -777,7 +818,7 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
       {templates.map(template => <article className="volcano-video-image-preview" key={template.id}>
         <div><strong>{template.name}</strong><span>{template.owner} · {template.shared ? "团队共享" : "个人"}{template.missingAssetCount ? ` · ${template.missingAssetCount} 个素材不可用` : ""}</span></div>
         <button className="secondary" type="button" disabled={locked} onClick={() => void applyTemplate(template)}>使用样片</button>
-        {template.canEdit && <><button className="secondary" type="button" disabled={busyTaskId === template.id} onClick={() => void changeTemplate(template, false)}>{template.shared ? "取消共享" : "共享"}</button><button className="ghost" type="button" disabled={busyTaskId === template.id} onClick={() => void changeTemplate(template, true)}>删除</button></>}
+        {template.canEdit && <><button className="secondary" type="button" disabled={busyTemplate} onClick={() => void changeTemplate(template, false)}>{template.shared ? "取消共享" : "共享"}</button><button className="ghost" type="button" disabled={busyTemplate} onClick={() => void changeTemplate(template, true)}>删除</button></>}
       </article>)}
     </section>}
 
@@ -803,6 +844,11 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
         <div className="volcano-history-controls">
           {capabilities?.teamGallery && <button className="secondary video-section-link" type="button"
             onClick={() => jumpToVideos("team-videos")}><ArrowDown size={15}/>查看团队成片</button>}
+          <label className="video-history-search">
+            <Search size={15} aria-hidden="true"/>
+            <input type="search" aria-label="搜索我的任务" placeholder="提示词、素材名或任务编号"
+              value={historyQuery} onChange={event => { setPlayingTask(""); setHistoryQuery(event.target.value); }}/>
+          </label>
           <select aria-label="筛选任务状态" value={historyFilter} onChange={(event) => {
             setPlayingTask("");
             setHistoryFilter(event.target.value as typeof historyFilter);
@@ -815,50 +861,60 @@ function AccountWorkspace({ draftScope, username, adminUsage, onManageKeys, onSh
           }}><RefreshCw size={17} className={history.loading ? "spin" : ""} /></button>
         </div>
       </header>
+      {filtering && <div className="video-filter-result">
+        <span role="status">匹配 {visibleTasks.length} / {tasks.length} 个任务</span>
+        <button className="ghost" type="button" onClick={clearHistoryFilters}><X size={14}/>清除筛选</button>
+      </div>}
       {history.error && <div className="volcano-video-alert" role="alert">
         <AlertTriangle size={17} /><span>任务刷新失败。{history.error} {activeTasks ? "将自动重试查询。" : "请点击刷新任务重试。"}</span>
       </div>}
-      {history.loading && !hasLoadedTasks && !tasks.length ? <div className="volcano-video-empty"><Loader2 className="spin" size={20} />正在载入任务</div> : !visibleTasks.length ? <div className="volcano-video-empty"><Video size={25} /><strong>{!hasLoadedTasks ? "任务记录暂不可用" : tasks.length ? "此状态下暂无任务" : "还没有官方视频任务"}</strong></div> : <div className="volcano-video-task-list">
-        {visibleTasks.map((task) => <article className="panel volcano-video-task" key={task.id}>
-          <div className="volcano-video-task-info">
-            <div className="volcano-video-task-meta"><span className={`status-pill status-${task.submissionUncertain ? "queued" : task.status}`}>{statusLabel(task)}</span><strong>{capabilities?.models.find(model => model.id === task.input.model)?.label || task.input.model}</strong><time>{formatDate(task.createdAt)}</time></div>
-            <p className="volcano-video-task-prompt">{task.input.prompt}</p>
-            {!!task.input.referenceImages?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />参考图片：{task.input.referenceImages.map(image => image.fileName || "已上传").join("、")}</p>}
-            {!!task.input.references?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />引用素材：{task.input.references.map(reference => `${reference.type === "image" ? "图片" : reference.type === "video" ? "视频" : "音频"} · ${reference.fileName || "外部链接"}`).join("、")}</p>}
-            {task.input.firstFrameImage && <p className="volcano-video-task-image"><ImagePlus size={14} />首帧图片：{task.input.firstFrameImage.fileName || "已上传"}</p>}
-            <span className="volcano-video-task-settings">{RATIO_LABELS[task.input.ratio] || task.input.ratio} · {task.input.duration === -1 ? "智能时长" : `${task.input.duration} 秒`} · {task.input.resolution} · {task.input.generateAudio ? "有声" : "无声"}</span>
-            {task.error && !task.submissionUncertain && <p className="volcano-video-task-error">{task.error}</p>}
-            {task.reviewClosedAt && <p className="volcano-video-task-warning">管理员已于 {new Date(task.reviewClosedAt).toLocaleString("zh-CN")} 人工核对。未重新提交。</p>}
-            {task.submissionUncertain && !task.reviewClosedAt && <p className="volcano-video-task-warning">
-              {task.error || "尚未确认上游是否接单。"} 可能已计费，请勿重复提交。核对只查询原任务。任务编号 {task.id}
-            </p>}
-            {task.missingReferences && !task.submissionUncertain && <p className="volcano-video-task-warning">原参考素材已过期或不可访问。{task.resumeAvailable ? "恢复已有结果无需重新上传。" : "请复用提示词和参数并重新上传素材。"}</p>}
-            {checkResult?.id === task.id && <p role={checkResult.failed ? "alert" : "status"}>{checkResult.message}</p>}
-            {task.warning && !task.submissionUncertain && <p className="volcano-video-task-warning">{task.warning}</p>}
-            <TaskUsage task={task} canSeeCosts={canSeeCosts} />
-            <div className="volcano-video-task-actions">
-              {task.status === "done" && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void saveTemplate(task)}>保存为样片</button>}
-              {(task.status === "queued" || task.status === "running") && <button className="secondary" type="button" disabled={busyTaskId === task.id} onClick={() => void cancel(task)}><X size={15} />取消</button>}
-              {task.missingReferences && !task.submissionUncertain && <button className="secondary" type="button" disabled={locked} onClick={() => reuseSettings(task)}>复用提示词和参数</button>}
-              {task.submissionUncertain && !task.reviewClosedAt && <button className="secondary" type="button" disabled={!!busyTaskId} onClick={() => void reconcile(task.id)}><RefreshCw size={15} />核对上游状态</button>}
-              {canRetryOrResume(task) && <button className="secondary" type="button" disabled={busyTaskId === task.id || (!task.resumeAvailable && activeTasks)} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
+      {history.loading && !hasLoadedTasks && !tasks.length ? <div className="volcano-video-empty"><Loader2 className="spin" size={20} />正在载入任务</div> : !visibleTasks.length ? <div className="volcano-video-empty"><Video size={25} /><strong>{!hasLoadedTasks ? "任务记录暂不可用" : tasks.length ? "没有匹配的任务，请更换关键词或清除筛选" : "还没有官方视频任务"}</strong></div> : <div className="volcano-video-task-list">
+        {visibleTasks.map((task) => {
+          const feedback = taskFeedback[task.id];
+          return <article className="panel volcano-video-task" key={task.id}>
+            <div className="volcano-video-task-info">
+              <div className="volcano-video-task-meta">
+                <span className={`status-pill status-${task.submissionUncertain ? "queued" : task.status}`}>{statusLabel(task)}</span>
+                <strong>{capabilities?.models.find(model => model.id === task.input.model)?.label || task.input.model}</strong>
+                {Number.isFinite(Date.parse(task.createdAt)) && <time>{formatDate(task.createdAt)}</time>}
+              </div>
+              <TaskPrompt text={task.input.prompt} />
+              {!!task.input.referenceImages?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />参考图片：{task.input.referenceImages.map(image => image.fileName || "已上传").join("、")}</p>}
+              {!!task.input.references?.length && <p className="volcano-video-task-image"><ImagePlus size={14} />引用素材：{task.input.references.map(reference => `${reference.type === "image" ? "图片" : reference.type === "video" ? "视频" : "音频"} · ${reference.fileName || "外部链接"}`).join("、")}</p>}
+              {task.input.firstFrameImage && <p className="volcano-video-task-image"><ImagePlus size={14} />首帧图片：{task.input.firstFrameImage.fileName || "已上传"}</p>}
+              <span className="volcano-video-task-settings">{RATIO_LABELS[task.input.ratio] || task.input.ratio} · {task.input.duration === -1 ? "智能时长" : `${task.input.duration} 秒`} · {task.input.resolution} · {task.input.generateAudio ? "有声" : "无声"}</span>
+              {task.error && !task.submissionUncertain && <p className="volcano-video-task-error">{task.error}</p>}
+              {task.reviewClosedAt && <p className="volcano-video-task-warning">管理员已于 {new Date(task.reviewClosedAt).toLocaleString("zh-CN")} 人工核对。未重新提交。</p>}
+              {task.submissionUncertain && !task.reviewClosedAt && <p className="volcano-video-task-warning">
+                {task.error || "尚未确认上游是否接单。"} 可能已计费，请勿重复提交。核对只查询原任务。任务编号 {task.id}
+              </p>}
+              {task.missingReferences && !task.submissionUncertain && <p className="volcano-video-task-warning">原参考素材已过期或不可访问。{task.resumeAvailable ? "恢复已有结果无需重新上传。" : "请复用提示词和参数并重新上传素材。"}</p>}
+              {feedback?.message && <p className={feedback.failed ? "volcano-video-task-error" : "volcano-video-task-settings"}
+                role={feedback.failed ? "alert" : "status"}>{feedback.message}</p>}
+              {task.warning && !task.submissionUncertain && <p className="volcano-video-task-warning">{task.warning}</p>}
+              <TaskUsage task={task} canSeeCosts={canSeeCosts} />
+              <div className="volcano-video-task-actions">
+                {task.status === "done" && <button className="secondary" type="button" disabled={feedback?.pending} onClick={() => void saveTemplate(task)}>保存为样片</button>}
+                {(task.status === "queued" || task.status === "running") && <button className="secondary" type="button" disabled={feedback?.pending} onClick={() => void cancel(task)}><X size={15} />取消</button>}
+                {task.missingReferences && !task.submissionUncertain && <button className="secondary" type="button" disabled={locked} onClick={() => reuseSettings(task)}>复用提示词和参数</button>}
+                {task.submissionUncertain && !task.reviewClosedAt && <button className="secondary" type="button" disabled={feedback?.pending} onClick={() => void reconcile(task.id)}><RefreshCw size={15} />核对上游状态</button>}
+                {canRetryOrResume(task) && <button className="secondary" type="button" disabled={feedback?.pending || (!task.resumeAvailable && activeTasks)} onClick={() => void retry(task)}><RefreshCw size={15} />{task.resumeAvailable ? "恢复结果" : "重试"}</button>}
+              </div>
             </div>
-          </div>
-          {!task.resultExpired && task.results[0]?.url ? <figure className="my-video-preview">
-            {playingTask === task.id
-              ? <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls controlsList="nodownload" autoPlay playsInline />
-              : <button type="button" className="volcano-video-player" aria-label="播放我的成片" onClick={() => setPlayingTask(task.id)}>
-                  <img loading="lazy" alt="" src={`/workbench/volcano-video/tasks/${encodeURIComponent(task.id)}/poster?v=${encodeURIComponent(task.updatedAt || task.createdAt)}`}
-                    onError={event => { event.currentTarget.hidden = true; }}/>
-                  <span><Play size={17} fill="currentColor"/></span>
-                </button>}
-            <figcaption>我的成片 · <strong>{username}</strong>
-              {task.status === "done" ? <PersonalVideoDownloads key={draftScope + ":" + task.id} id={task.id} account={draftScope}>
-                {downloadButton(task.id, task.results[0].url, "备用下载")}
-              </PersonalVideoDownloads> : downloadButton(task.id, task.results[0].url)}
-            </figcaption>
-          </figure> : <div className="volcano-video-output"><Video size={25} /><span>{task.resultExpired ? "视频已过期" : task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
-        </article>)}
+            {!task.resultExpired && task.results[0]?.url ? <figure className="my-video-preview">
+              {playingTask === task.id
+                ? <video className="volcano-video-player" src={`${task.results[0].url}${task.results[0].url.includes("?") ? "&" : "?"}v=${encodeURIComponent(task.updatedAt || task.createdAt)}`} controls controlsList="nodownload" autoPlay playsInline />
+                : <button type="button" className="volcano-video-player" aria-label="播放我的成片" onClick={() => setPlayingTask(task.id)}>
+                    <img loading="lazy" alt="" src={`/workbench/volcano-video/tasks/${encodeURIComponent(task.id)}/poster?v=${encodeURIComponent(task.updatedAt || task.createdAt)}`}
+                      onError={event => { event.currentTarget.hidden = true; }}/>
+                    <span><Play size={17} fill="currentColor"/></span>
+                  </button>}
+              <figcaption>我的成片 · <strong>{username}</strong>
+                {downloadButton(task.id, task.results[0].url, { personal: task.status === "done" })}
+              </figcaption>
+            </figure> : <div className="volcano-video-output"><Video size={25} /><span>{task.resultExpired ? "视频已过期" : task.status === "queued" ? "等待执行" : task.status === "running" ? "生成完成后显示预览" : "暂无视频结果"}</span></div>}
+          </article>;
+        })}
       </div>}
     </section>
     {capabilities?.teamGallery && view === "create" && <VolcanoTeamGallery account={draftScope}/>}

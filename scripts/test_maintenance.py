@@ -9,7 +9,9 @@ from maintenance import job_health
 
 class HealthTest(unittest.TestCase):
     def test_unresolved_and_stalled_work_only(self):
-        now = datetime.now(timezone.utc)
+        # SQLite's millisecond clock can lag a just-created Python timestamp.
+        # Keep "recent" fixtures inside the 24-hour interval on both clocks.
+        now = datetime.now(timezone.utc) - timedelta(seconds=1)
         with closing(sqlite3.connect(":memory:")) as db:
             db.execute("CREATE TABLE records(collection TEXT, payload TEXT)")
 

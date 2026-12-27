@@ -27,28 +27,55 @@ async function canReachCloud(url: string, signal: AbortSignal) {
   }
 }
 
-export function PersonalVideoDownloads({id, account, children}: {id:string; account:string; children:ReactNode}) {
+function PersonalVideoDownloads({id, account, backupActive, renderBackup}: {
+  id: string;
+  account: string;
+  backupActive: boolean;
+  renderBackup: (onStart: () => void) => ReactNode;
+}) {
   const pending = useRef<AbortController>();
   const [busy, setBusy] = useState<LinkAction>();
   const [notice, setNotice] = useState("");
   const [manual, setManual] = useState("");
+  const [expiresAt, setExpiresAt] = useState(0);
+  useEffect(() => {
+    if (!expiresAt) return;
+    const timer = window.setTimeout(() => {
+      setManual("");
+      setNotice("链接已过期，请重新复制链接。");
+      setExpiresAt(0);
+    }, Math.max(0, expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [expiresAt]);
   useEffect(() => () => {
     pending.current?.abort();
     pending.current = undefined;
   }, [account,id]);
 
+  function switchToBackup() {
+    // A late response or connectivity probe must never open a second download.
+    if (busy === "download") {
+      pending.current?.abort();
+      pending.current = undefined;
+      setBusy(undefined);
+    }
+    if (busy !== "copy" && !expiresAt) setNotice("");
+  }
+
   async function handle(action: LinkAction) {
-    if (pending.current) return;
+    if (pending.current || (action === "download" && backupActive)) return;
     const controller = new AbortController();
     pending.current = controller;
     const timer = window.setTimeout(() => controller.abort(), 12_000);
     setBusy(action);
+    setExpiresAt(0);
     setManual("");
     setNotice("");
     try {
       const checkAccount = captureAccountGuard();
       const link = await requestVideoLink(id,account,controller.signal);
       controller.signal.throwIfAborted();
+      window.clearTimeout(timer);
       const until = new Date(link.expiresAt).toLocaleString("zh-CN", {
         month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit", hour12:false,
       });
@@ -56,12 +83,14 @@ export function PersonalVideoDownloads({id, account, children}: {id:string; acco
       if (action === "copy") {
         try {
           await navigator.clipboard.writeText(link.url);
+          if (controller.signal.aborted) return;
           setNotice(source + "链接已复制，有效至 " + until + "。持链接者可下载。");
         } catch {
           if (controller.signal.aborted) return;
           setManual(link.url);
           setNotice("请手动复制，有效至 " + until + "。持链接者可下载。");
         }
+        setExpiresAt(link.expiresAt);
       } else {
         const direct = link.direct && await canReachCloud(link.url, controller.signal);
         controller.signal.throwIfAborted();
@@ -90,14 +119,15 @@ export function PersonalVideoDownloads({id, account, children}: {id:string; acco
   }
 
   return <div className="personal-video-downloads">
-    <button className="secondary direct-video-download" type="button" disabled={!!busy} onClick={()=>void handle("download")}>
+    <button className="secondary direct-video-download" type="button" disabled={!!busy || backupActive}
+      title={backupActive ? "请先暂停备用下载" : undefined} onClick={()=>void handle("download")}>
       <Download size={14}/>{busy === "download" ? "获取中…" : "高速下载"}
     </button>
     <button type="button" className="secondary" title="持有临时链接的人无需登录即可下载，请仅发给可信的人"
       disabled={!!busy} onClick={()=>void handle("copy")}>
       <Link2 size={14}/>{busy === "copy" ? "获取中…" : "复制链接"}
     </button>
-    {children}
+    {renderBackup(switchToBackup)}
     {notice && <small role="status">{notice}</small>}
     {manual && <input readOnly aria-label="临时下载链接" value={manual} onFocus={e=>e.currentTarget.select()} />}
   </div>;
@@ -172,25 +202,33 @@ export function useVideoDownloads(account: string) {
     }
   }
 
-  return function downloadButton(id: string, url: string, label = "下载视频", canvasId?: string) {
+  return function downloadButton(id: string, url: string, options: {
+    label?: string; canvasId?: string; personal?: boolean;
+  } = {}) {
+    const { canvasId, personal, label = personal ? "备用下载" : "下载视频" } = options;
     const filename = (canvasId ? "video-canvas-" : "seedance-") + id + ".mp4";
     const local = url === videoMediaPath(id, canvasId);
-    const direct = <a key={id} className="secondary" href={local ? url + "?download=1" : url} download={filename}>
-      <Download size={15}/>{status[id]?.fallback ? "浏览器下载" : label}</a>;
-    if (!local || typeof AbortSignal.any !== "function") return direct;
     const job = jobs.current.get(id);
     const state = status[id];
-    return <div key={id} className="video-download">
-      {job?.controller
-        ? <button className="secondary" type="button" onClick={() => job.controller?.abort()}><Pause size={15}/>暂停下载</button>
-        : <button className="secondary" type="button" onClick={() => void start(id, filename, canvasId)}><Download size={15}/>{job ? "继续下载" : label}</button>}
-      {job && <>
-        <progress aria-label="视频下载进度" value={state?.percent || 0} max={100}/>
-        <span>{state?.percent || 0}%</span>
-        <button className="icon-button" type="button" aria-label="取消下载" title="取消下载" onClick={() => discard(id)}><X size={15}/></button>
-      </>}
-      <span role="status">{state?.retrying ? "连接中断，正在续传…" : state?.message}</span>
-      {state?.fallback && direct}
-    </div>;
+    function renderButton(onStart?: () => void) {
+      const direct = <a key={id} className="secondary" onClick={onStart} href={local ? url + "?download=1" : url} download={filename}>
+        <Download size={15}/>{state?.fallback ? "浏览器下载" : label}</a>;
+      if (!local || typeof AbortSignal.any !== "function") return direct;
+      return <div key={id} className="video-download">
+        {job?.controller
+          ? <button className="secondary" type="button" onClick={() => job.controller?.abort()}><Pause size={15}/>暂停下载</button>
+          : <button className="secondary" type="button" onClick={() => { onStart?.(); void start(id, filename, canvasId); }}><Download size={15}/>{job ? "继续下载" : label}</button>}
+        {job && <>
+          <progress aria-label="视频下载进度" value={state?.percent || 0} max={100}/>
+          <span>{state?.percent || 0}%</span>
+          <button className="icon-button" type="button" aria-label="取消下载" title="取消下载" onClick={() => discard(id)}><X size={15}/></button>
+        </>}
+        <span role="status">{state?.retrying ? "连接中断，正在续传…" : state?.message}</span>
+        {state?.fallback && direct}
+      </div>;
+    }
+    return personal
+      ? <PersonalVideoDownloads key={account + ":" + id} id={id} account={account} backupActive={!!job?.controller} renderBackup={renderButton}/>
+      : renderButton();
   };
 }

@@ -107,8 +107,24 @@ export async function loadVolcanoVideoCapabilities(): Promise<VolcanoVideoCapabi
 }
 
 export async function loadVolcanoVideoTasks(account: string): Promise<VolcanoVideoTask[]> {
-  const body = await request("/workbench/volcano-video/tasks", {headers:scopeHeaders(account)});
-  return Array.isArray(body.tasks) ? body.tasks : [];
+  // A pending read blocks the next poll. Bound the entire read, including JSON decoding.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const body = await request("/workbench/volcano-video/tasks", {
+      headers: scopeHeaders(account), signal: controller.signal,
+    });
+    // Older canvas entries can lack a creation date, unlike a new submission receipt.
+    if (!Array.isArray(body?.tasks) || !body.tasks.every(hasTaskData)) {
+      throw new Error("未收到完整的任务列表。");
+    }
+    return body.tasks;
+  } catch (cause) {
+    if (controller.signal.aborted) throw new Error("任务列表加载超时。");
+    throw cause;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export type TeamVideo = { id: string; username: string; createdAt: string };
@@ -139,9 +155,13 @@ export async function deleteVideoTemplate(id: string): Promise<void> {
   await request(`/workbench/volcano-video/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
+function hasTaskData(task?: VolcanoVideoTask): task is VolcanoVideoTask {
+  return !!task?.id && !!task.input && Array.isArray(task.results);
+}
+
 function submittedTask(body: { task?: VolcanoVideoTask }): VolcanoVideoTask {
   const task = body?.task;
-  if (!task?.id || !task.input || !Array.isArray(task.results) || !Number.isFinite(Date.parse(task.createdAt))) {
+  if (!hasTaskData(task) || !Number.isFinite(Date.parse(task.createdAt))) {
     throw new Error("服务器未返回完整的视频任务。");
   }
   return task;
@@ -175,9 +195,13 @@ export async function reconcileVolcanoVideoTask(id: string): Promise<{ task: Vol
 }
 
 export async function retryVolcanoVideoTask(id: string, account?: string): Promise<VolcanoVideoTask> {
-  return (await request(`/workbench/volcano-video/tasks/${encodeURIComponent(id)}/retry`, { method: "POST", headers: scopeHeaders(account) })).task;
+  return submittedTask(await request(`/workbench/volcano-video/tasks/${encodeURIComponent(id)}/retry`, {
+    method: "POST", headers: scopeHeaders(account), signal: AbortSignal.timeout(30_000),
+  }));
 }
 
 export async function cancelVolcanoVideoTask(id: string): Promise<VolcanoVideoTask> {
-  return (await request(`/workbench/volcano-video/tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" })).task;
+  return submittedTask(await request(`/workbench/volcano-video/tasks/${encodeURIComponent(id)}/cancel`, {
+    method: "POST", signal: AbortSignal.timeout(30_000),
+  }));
 }
